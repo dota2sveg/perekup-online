@@ -1,16 +1,24 @@
-PEREKUP ONLINE — GITHUB PAGES
+ПЕРЕКУП СИМУЛЯТОР 2D — GITHUB PAGES
 
-1) Create a new repository on GitHub. Name it: perekup-online
-2) Set visibility to Public.
-3) Upload ALL files and folders from this package to the repository root.
-   IMPORTANT: index.html must be in the root, not inside another folder.
-4) Open Settings -> Pages.
-5) Under Build and deployment choose: Deploy from a branch.
-6) Branch: main; Folder: / (root). Press Save.
-7) Wait until GitHub Pages publishes the site. Your address will be:
-   https://YOUR-GITHUB-NAME.github.io/perekup-online/
-8) Open that address in Safari on iPhone -> Share -> Add to Home Screen.
+В архиве уже подготовлена структура сайта. Главный файл index.html лежит в корне.
 
-This package is a PWA wrapper for the supplied single-player HTML game.
-It does not add real multiplayer or server-side accounts. Some external libraries
-(Tailwind CDN, Three.js, Google Fonts) still need internet access.
+КАК ОПУБЛИКОВАТЬ:
+1. Создай новый репозиторий на GitHub (например, perekup-simulator).
+2. Загрузи ВСЁ содержимое этой папки в корень репозитория:
+   index.html, manifest.webmanifest, sw.js и папку icons.
+   Не загружай саму папку-обёртку, иначе GitHub Pages не найдёт index.html.
+3. Открой репозиторий: Settings → Pages.
+4. В Build and deployment выбери Deploy from a branch.
+5. Branch: main, Folder: / (root), затем Save.
+6. Подожди публикацию. Адрес будет:
+   https://ТВОЙ-ЛОГИН.github.io/ИМЯ-РЕПОЗИТОРИЯ/
+
+ЗАПУСК:
+- На компьютере просто открой опубликованный адрес в браузере.
+- На iPhone открой адрес в Safari → Поделиться → На экран «Домой».
+
+ВАЖНО:
+- Игровой код из присланного HTML сохранён как основа игры.
+- Добавлены manifest, иконки и Service Worker для установки как веб-приложения.
+- В игре остаются внешние зависимости (Tailwind, Three.js, Google Fonts), поэтому для их загрузки нужен интернет.
+- Это одиночная игра. Реальный общий онлайн между игроками требует отдельного сервера и здесь не добавляется.
