@@ -9318,21 +9318,357 @@ button[class*="bg-slate-800"]:not(.tab-btn):hover{background:rgba(255,255,255,.1
         { id: 'USR-1004', name: 'FastFlipper77', balance: 62000, online: false, banned: false, cars: 2, deals: 5 }
       ];
     }
+    // Remove duplicate WEB-* entry that matches the current player's own nickname
+    const myNickLow = ((state.profile && state.profile.name) || '').trim().toLowerCase();
+    if (myNickLow && myNickLow !== 'перекуп') {
+      state.adminPlayers = state.adminPlayers.filter(p => {
+        if (String(p.id).startsWith('WEB-') && String(p.name || '').trim().toLowerCase() === myNickLow) return false;
+        return true;
+      });
+    }
   }
 
-  function logAdminAction(action, target, amount, reason) {
+  function logAdminAction(action, target, amount, reason, cat = 'other', dir = 'neutral') {
     ensureAdminState();
+    const formattedAmt = typeof amount === 'number'
+      ? fmtMoney(amount)
+      : (amount != null && amount !== '' ? String(amount) : '—');
     state.adminAuditLogs.unshift({
+      id: 'LOG-' + Date.now().toString(36).toUpperCase() + '-' + Math.floor(Math.random() * 90 + 10),
       time: new Date().toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }),
       actor: (state.profile && state.profile.name) || 'OWNER',
       action,
-      target,
-      amount: amount != null ? fmtMoney(amount) : '—',
-      reason: reason || 'Без комментария'
+      target: target || '—',
+      amount: formattedAmt,
+      reason: reason || 'Без комментария',
+      cat,   // 'money' | 'car' | 'item' | 'mod' | 'other'
+      dir    // 'give' | 'take' | 'neutral'
     });
-    if (state.adminAuditLogs.length > 80) state.adminAuditLogs.pop();
+    if (state.adminAuditLogs.length > 250) state.adminAuditLogs.pop();
     saveState();
   }
+
+  const REGISTRY_SQL_SNIPPET = `-- Вставь это один раз в Supabase -> SQL Editor -> Run
+create table if not exists public.player_registry (
+  id text primary key,
+  nickname text not null,
+  email text,
+  balance bigint default 10000,
+  cars_count int default 0,
+  source text default 'web',
+  registered_at timestamptz default now(),
+  last_seen timestamptz default now()
+);
+create table if not exists public.player_events (
+  id bigserial primary key,
+  event_type text not null,
+  user_id text,
+  nickname text not null,
+  balance bigint default 0,
+  details text,
+  created_at timestamptz default now()
+);
+alter table public.player_registry enable row level security;
+alter table public.player_events enable row level security;
+create policy "reg_read" on public.player_registry for select using (true);
+create policy "reg_upsert" on public.player_registry for insert with check (true);
+create policy "reg_update" on public.player_registry for update using (true);
+create policy "ev_read" on public.player_events for select using (true);
+create policy "ev_insert" on public.player_events for insert with check (true);
+create table if not exists public.player_grants (
+  id bigserial primary key,
+  target_id text,
+  target_nick text not null,
+  grant_type text not null,
+  amount bigint default 0,
+  payload jsonb default '{}'::jsonb,
+  reason text,
+  actor text default 'OWNER',
+  claimed boolean default false,
+  created_at timestamptz default now()
+);
+alter table public.player_grants enable row level security;
+create policy "gr_read" on public.player_grants for select using (true);
+create policy "gr_insert" on public.player_grants for insert with check (true);
+create policy "gr_update" on public.player_grants for update using (true);`;
+
+  async function logPlayerEvent(eventType, nick, userId, email, balance, details) {
+    ensureAdminState();
+    const safeNick = (nick || 'Перекуп').trim();
+    const safeId = userId || ('WEB-' + safeNick.toLowerCase().replace(/[^a-zа-я0-9_]/gi, '').slice(0, 12));
+    const nowStr = new Date().toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+
+    // Local log & player registry (never duplicate yourself as a WEB-* row)
+    const myOwnNick = ((state.profile && state.profile.name) || '').trim().toLowerCase();
+    const isSelfEntry = (safeId === 'USR-0001') || (myOwnNick && safeNick.toLowerCase() === myOwnNick && String(safeId).startsWith('WEB-'));
+    let existing = state.adminPlayers.find(p => p.id === safeId || p.name.toLowerCase() === safeNick.toLowerCase());
+    if (!isSelfEntry) {
+      if (!existing) {
+        state.adminPlayers.unshift({
+          id: safeId,
+          name: safeNick,
+          email: email || '',
+          balance: Number(balance) || 0,
+          online: true,
+          banned: false,
+          cars: (state.garage || []).length,
+          deals: 0,
+          registeredAt: nowStr,
+          lastSeen: nowStr
+        });
+      } else {
+        existing.name = safeNick;
+        if (email) existing.email = email;
+        existing.balance = Number(balance) || existing.balance;
+        existing.online = true;
+        existing.lastSeen = nowStr;
+      }
+    }
+
+    const label = eventType === 'REGISTER' ? 'РЕГИСТРАЦИЯ' : eventType === 'LOGIN' ? 'ВХОД (АККАУНТ)' : 'ВХОД В ИГРУ';
+    logAdminAction(label, `${safeNick} (${safeId.slice(0, 12)})`, balance != null ? balance : state.money, details || (email ? `Email: ${email}` : 'Зашёл в игру'), 'auth', eventType === 'REGISTER' ? 'give' : 'neutral');
+
+    // Real Supabase sync if URL + ANON key are set
+    try {
+      const sbUrl = (localStorage.getItem('perekup_sb_url') || '').trim().replace(/\/$/, '');
+      const sbAnon = (localStorage.getItem('perekup_sb_anon') || '').trim();
+      if (!sbUrl || !sbAnon) return;
+      const headers = {
+        'Content-Type': 'application/json',
+        'apikey': sbAnon,
+        'Authorization': 'Bearer ' + sbAnon
+      };
+      fetch(`${sbUrl}/rest/v1/player_registry?on_conflict=id`, {
+        method: 'POST',
+        headers: { ...headers, 'Prefer': 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify({
+          id: safeId,
+          nickname: safeNick,
+          email: email || null,
+          balance: Math.round(Number(balance) || 0),
+          cars_count: (state.garage || []).length,
+          source: eventType === 'REGISTER' ? 'signup' : eventType === 'LOGIN' ? 'login' : 'welcome',
+          last_seen: new Date().toISOString()
+        })
+      }).catch(() => {});
+      fetch(`${sbUrl}/rest/v1/player_events`, {
+        method: 'POST',
+        headers: { ...headers, 'Prefer': 'return=minimal' },
+        body: JSON.stringify({
+          event_type: eventType,
+          user_id: safeId,
+          nickname: safeNick,
+          balance: Math.round(Number(balance) || 0),
+          details: details || (email ? `Email: ${email}` : 'Вход в игру')
+        })
+      }).catch(() => {});
+    } catch (_) {}
+  }
+
+  async function syncPlayersFromSupabase() {
+    const sbUrl = (localStorage.getItem('perekup_sb_url') || '').trim().replace(/\/$/, '');
+    const sbAnon = (localStorage.getItem('perekup_sb_anon') || '').trim();
+    if (!sbUrl || !sbAnon) {
+      toast('Сначала укажи Supabase URL и ANON KEY (вкладка «Онлайн» или кнопка «🌐 Supabase»)', 'warn');
+      return false;
+    }
+    const headers = { 'apikey': sbAnon, 'Authorization': 'Bearer ' + sbAnon };
+    try {
+      const [regRes, evRes] = await Promise.all([
+        fetch(`${sbUrl}/rest/v1/player_registry?select=*&order=last_seen.desc&limit=100`, { headers }),
+        fetch(`${sbUrl}/rest/v1/player_events?select=*&order=created_at.desc&limit=100`, { headers })
+      ]);
+      if (!regRes.ok || !evRes.ok) {
+        toast('Таблицы player_registry / player_events ещё не созданы. Нажми «⚙️ SQL» и вставь код в Supabase!', 'warn');
+        return false;
+      }
+      const regs = await regRes.json();
+      const evs = await evRes.json();
+      ensureAdminState();
+      const myNickSync = ((state.profile && state.profile.name) || '').trim().toLowerCase();
+      regs.forEach(r => {
+        if (String(r.id).startsWith('WEB-') && myNickSync && String(r.nickname || '').trim().toLowerCase() === myNickSync) return;
+        const dt = r.last_seen ? new Date(r.last_seen).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+        const regDt = r.registered_at ? new Date(r.registered_at).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : dt;
+        const idx = state.adminPlayers.findIndex(p => p.id === r.id);
+        const obj = {
+          id: r.id,
+          name: r.nickname,
+          email: r.email || '',
+          balance: Number(r.balance) || 0,
+          online: true,
+          banned: idx >= 0 ? state.adminPlayers[idx].banned : false,
+          cars: Number(r.cars_count) || 0,
+          deals: 0,
+          registeredAt: regDt,
+          lastSeen: dt
+        };
+        if (idx >= 0) state.adminPlayers[idx] = { ...state.adminPlayers[idx], ...obj };
+        else state.adminPlayers.push(obj);
+      });
+      evs.slice().reverse().forEach(ev => {
+        const t = ev.created_at ? new Date(ev.created_at).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+        const evId = 'SB-' + ev.id;
+        if (!state.adminAuditLogs.some(x => x.id === evId)) {
+          state.adminAuditLogs.unshift({
+            id: evId,
+            time: t,
+            actor: 'SUPABASE',
+            action: ev.event_type === 'REGISTER' ? 'РЕГИСТРАЦИЯ' : ev.event_type === 'LOGIN' ? 'ВХОД (АККАУНТ)' : 'ВХОД В ИГРУ',
+            target: `${ev.nickname} (${(ev.user_id || '').slice(0, 10)})`,
+            amount: fmtMoney(Number(ev.balance) || 0),
+            reason: ev.details || 'Событие онлайн',
+            cat: 'auth',
+            dir: ev.event_type === 'REGISTER' ? 'give' : 'neutral'
+          });
+        }
+      });
+      if (state.adminAuditLogs.length > 250) state.adminAuditLogs.length = 250;
+      saveState();
+      toast(`✅ Загружено игроков: ${regs.length}, событий: ${evs.length}`, 'ok');
+      return true;
+    } catch (e) {
+      toast('Ошибка загрузки из Supabase: ' + (e.message || e), 'err');
+      return false;
+    }
+  }
+
+  async function sendOnlineGrant(targetPl, grantType, amount = 0, payload = {}, reason = 'OWNER') {
+    try {
+      const sbUrl = (localStorage.getItem('perekup_sb_url') || '').trim().replace(/\/$/, '');
+      const sbAnon = (localStorage.getItem('perekup_sb_anon') || '').trim();
+      if (!sbUrl || !sbAnon || !targetPl) return false;
+      const res = await fetch(`${sbUrl}/rest/v1/player_grants`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'apikey': sbAnon,
+          'Authorization': 'Bearer ' + sbAnon,
+          'Prefer': 'return=minimal'
+        },
+        body: JSON.stringify({
+          target_id: targetPl.id || null,
+          target_nick: targetPl.name || '',
+          grant_type: grantType,
+          amount: Math.round(Number(amount) || 0),
+          payload: payload || {},
+          reason: reason || 'OWNER',
+          actor: (state.profile && state.profile.name) || 'OWNER',
+          claimed: false
+        })
+      });
+      return res.ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  let _checkingGrants = false;
+  async function checkOnlineGrants() {
+    if (_checkingGrants) return;
+    const sbUrl = (localStorage.getItem('perekup_sb_url') || '').trim().replace(/\/$/, '');
+    const sbAnon = (localStorage.getItem('perekup_sb_anon') || '').trim();
+    if (!sbUrl || !sbAnon) return;
+    const myNick = ((state.profile && state.profile.name) || localStorage.getItem('perekup_sb_nick') || '').trim();
+    if (!myNick || myNick === 'Перекуп') return;
+    _checkingGrants = true;
+    try {
+      const headers = { 'apikey': sbAnon, 'Authorization': 'Bearer ' + sbAnon };
+      const q = `${sbUrl}/rest/v1/player_grants?claimed=eq.false&target_nick=ilike.${encodeURIComponent(myNick)}&order=id.asc&limit=20`;
+      const res = await fetch(q, { headers });
+      if (!res.ok) return;
+      const rows = await res.json();
+      if (!Array.isArray(rows) || !rows.length) return;
+      let changed = false;
+      for (const g of rows) {
+        // Mark claimed first so it won't double-apply on parallel tabs
+        const patchRes = await fetch(`${sbUrl}/rest/v1/player_grants?id=eq.${g.id}&claimed=eq.false`, {
+          method: 'PATCH',
+          headers: { ...headers, 'Content-Type': 'application/json', 'Prefer': 'return=representation' },
+          body: JSON.stringify({ claimed: true })
+        });
+        if (!patchRes.ok) continue;
+        const patched = await patchRes.json();
+        if (!Array.isArray(patched) || !patched.length) continue;
+
+        const amt = Number(g.amount) || 0;
+        const pl = g.payload || {};
+        if (g.grant_type === 'money_add') {
+          state.money += amt;
+          sfx.cash();
+          spawnParticles('cash', 28);
+          toast(`🎁 OWNER (${g.actor}) выдал тебе +${fmtMoney(amt)}! ${g.reason ? '· ' + g.reason : ''}`, 'ok');
+        } else if (g.grant_type === 'money_sub') {
+          state.money = Math.max(0, state.money - amt);
+          sfx.error();
+          toast(`⚠️ OWNER (${g.actor}) списал −${fmtMoney(amt)}. ${g.reason ? '· ' + g.reason : ''}`, 'warn');
+        } else if (g.grant_type === 'money_set') {
+          state.money = Math.max(0, amt);
+          sfx.iphoneMsg();
+          toast(`ℹ️ OWNER (${g.actor}) установил твой баланс: ${fmtMoney(state.money)}`, 'info');
+        } else if (g.grant_type === 'car_add' && pl.brand && pl.model) {
+          if (state.garage.length >= state.maxSlots) state.maxSlots = state.garage.length + 1;
+          state.garage.unshift({
+            id: state.nextId++,
+            brand: pl.brand, model: pl.model, body: pl.body || 'sedan', tier: 4, year: 2024, mileage: 10,
+            basePrice: Number(pl.price) || 50000, color: pl.color || '#0f172a', colorName: pl.colorName || 'Black',
+            origColor: pl.color || '#0f172a', repainted: false,
+            bodyCond: 100, engineCond: 100, interiorCond: 100, wash: 100, defects: [],
+            inspected: true, paintChecked: true, tuning: { spoiler: true, tint: true, rims: true },
+            listed: false, listPrice: 0, boughtPrice: 0, invested: 0, exactPhoto: pl.photo || 'supercar',
+            plate: genPlate(), vin: genVIN(pl.brand), owners: 1, fuel: 'Бензин', gearbox: 'Автомат',
+            engineVol: pl.engineVol || '4.0 V8', trim: pl.tag || 'ONLINE GIFT', accidents: 'Без ДТП',
+            serviceHistory: 'Подарок OWNER', collectionTag: pl.tag || undefined
+          });
+          sfx.upgrade();
+          toast(`🚗 OWNER подарил тебе: ${pl.brand} ${pl.model}!`, 'ok');
+        } else if (g.grant_type === 'car_take' && pl.brand && pl.model) {
+          const idx = state.garage.findIndex(c => c.brand === pl.brand && c.model === pl.model);
+          if (idx >= 0) state.garage.splice(idx, 1);
+          sfx.error();
+          toast(`🗑 OWNER изъял авто: ${pl.brand} ${pl.model}`, 'warn');
+        } else if (g.grant_type === 'slot_add') {
+          state.maxSlots += Math.max(1, amt || 1);
+          sfx.upgrade();
+          toast(`🏠 OWNER добавил +${Math.max(1, amt || 1)} слот гаража!`, 'ok');
+        } else if (g.grant_type === 'slot_sub') {
+          state.maxSlots = Math.max(1, state.maxSlots - Math.max(1, amt || 1));
+          sfx.error();
+          toast(`🏠 OWNER убрал −${Math.max(1, amt || 1)} слот гаража.`, 'warn');
+        } else if (g.grant_type === 'wanted_clear') {
+          state.wanted = 0;
+          sfx.buy();
+          toast(`👮 OWNER снял тебе весь розыск (0★)!`, 'ok');
+        } else if (g.grant_type === 'wanted_add') {
+          state.wanted = Math.min(5, state.wanted + 1);
+          sfx.alarm();
+          toast(`🚨 OWNER добавил тебе +1★ розыска!`, 'warn');
+        } else if (g.grant_type === 'plate_add' && pl.code) {
+          if (!Array.isArray(state.myPlates)) state.myPlates = [];
+          const pObj = buildGrantedPlate(pl.code, Number(pl.value) || Number(g.amount) || 0);
+          state.myPlates.unshift(pObj);
+          sfx.upgrade();
+          toast(`🔢 OWNER выдал тебе номер: ${pObj.text} (${fmtMoney(pObj.value)})!`, 'ok');
+        } else if (g.grant_type === 'item_note') {
+          sfx.iphoneMsg();
+          toast(`🎁 Сообщение от OWNER: ${pl.item || 'Бонус'} ×${pl.qty || 1}`, 'ok');
+        }
+        changed = true;
+      }
+      if (changed) {
+        saveState();
+        renderAll();
+      }
+    } catch (_) {
+    } finally {
+      _checkingGrants = false;
+    }
+  }
+  setInterval(checkOnlineGrants, 12000);
+  setTimeout(checkOnlineGrants, 2500);
+
+  let _admSelectedPlayerId = 'USR-0001';
+  let _admLogFilter = 'all';
 
   const OWNER_PIN_HASH = '797843fe05c58234824ea62db072f6cf49e0d5279298ef373b9770ca8ad935fc';
 
@@ -9479,6 +9815,106 @@ button[class*="bg-slate-800"]:not(.tab-btn):hover{background:rgba(255,255,255,.1
     });
   }
 
+  function normalizeCarQuery(str) {
+    let q = String(str || '').toLowerCase().trim();
+    const map = [
+      ['бугатти', 'bugatti'], ['бугати', 'bugatti'], ['широн', 'chiron'], ['болид', 'bolide'], ['нуар', 'voiture noire'],
+      ['ламборгини', 'lamborghini'], ['ламба', 'lamborghini'], ['урус', 'urus'], ['хуракан', 'huracan'], ['авентадор', 'aventador'], ['ревуэльто', 'revuelto'],
+      ['феррари', 'ferrari'], ['ферик', 'ferrari'],
+      ['макларен', 'mclaren'], ['сенна', 'senna'],
+      ['порше', 'porsche'], ['порш', 'porsche'], ['кайен', 'cayenne'],
+      ['роллс', 'rolls-royce'], ['ролс', 'rolls-royce'], ['куллинан', 'cullinan'], ['кулинан', 'cullinan'],
+      ['бентли', 'bentley'], ['континенталь', 'continental'],
+      ['гелик', 'g 63'], ['г63', 'g 63'], ['мерседес', 'mercedes'], ['мерс', 'mercedes'], ['майбах', 'maybach'],
+      ['бмв', 'bmw'], ['эм5', 'm5'], ['м5', 'm5'], ['м4', 'm4'], ['м3', 'm3'], ['х5', 'x5'], ['х6', 'x6'], ['х7', 'x7'],
+      ['ауди', 'audi'], ['рс6', 'rs6'], ['рс7', 'rs7'], ['рс3', 'rs3'], ['р8', 'r8'],
+      ['ниссан', 'nissan'], ['скайлайн', 'skyline'], ['гтр', 'gt-r'], ['р34', 'r34'], ['р35', 'r35'],
+      ['тойота', 'toyota'], ['супра', 'supra'], ['камри', 'camry'], ['королла', 'corolla'], ['крузак', 'land cruiser'],
+      ['додж', 'dodge'], ['хеллкат', 'hellcat'], ['челленджер', 'challenger'],
+      ['камаро', 'camaro'], ['мустанг', 'mustang'], ['форд', 'ford'], ['шевроле', 'chevrolet'],
+      ['шкода', 'skoda'], ['октавия', 'octavia'], ['субару', 'subaru'], ['импреза', 'wrx'],
+      ['мазда', 'mazda'], ['хонда', 'honda'], ['аккорд', 'accord'], ['лексус', 'lexus'], ['рейндж', 'range rover'],
+      ['кенигсегг', 'koenigsegg'], ['пагани', 'pagani'], ['мансори', 'mansory']
+    ];
+    for (const [ru, en] of map) {
+      if (q.includes(ru)) q = q.replaceAll(ru, en);
+    }
+    return q.replace(/\s+/g, ' ').trim();
+  }
+
+  function buildGrantedPlate(rawStr, customVal) {
+    const clean = String(rawStr || '').toUpperCase().replace(/[^A-ZА-Я0-9]/gi, '').trim();
+    // Parse standard Russian/custom plate like А777АА77
+    const m = clean.match(/^([A-ZА-Я])(\d{3})([A-ZА-Я])([A-ZА-Я])(\d{2,3})?$/i);
+    let l1 = 'А', num = '777', l2 = 'А', l3 = 'А', reg = '77';
+    if (m) {
+      l1 = m[1].toUpperCase();
+      num = m[2];
+      l2 = m[3].toUpperCase();
+      l3 = m[4].toUpperCase();
+      reg = m[5] || '77';
+    } else if (clean.length >= 4) {
+      const digits = (clean.match(/\d+/) || ['777'])[0].slice(0, 3).padStart(3, '0');
+      const letters = clean.replace(/\d/g, '');
+      l1 = (letters[0] || 'А').toUpperCase();
+      num = digits;
+      l2 = (letters[1] || l1).toUpperCase();
+      l3 = (letters[2] || l1).toUpperCase();
+      reg = '77';
+    }
+    const text = `${l1}${num}${l2}${l3} ${reg}`;
+    const sameDigits = num[0] === num[1] && num[1] === num[2];
+    const sameLetters = l1 === l2 && l2 === l3;
+    const isMirror = num[0] === num[2];
+    let autoVal = 25000;
+    let rarity = 'rare';
+    let reason = 'VIP-номер (выдача OWNER)';
+    if (sameDigits && sameLetters) {
+      autoVal = 185000; rarity = 'legendary'; reason = 'Три одинаковые буквы и цифры · Легенда';
+    } else if (sameDigits || num === '001') {
+      autoVal = 75000; rarity = 'epic'; reason = 'Красивые цифры · Блатная серия';
+    } else if (sameLetters) {
+      autoVal = 45000; rarity = 'rare'; reason = 'Три одинаковые буквы · Спецсерия';
+    } else if (isMirror) {
+      autoVal = 30000; rarity = 'rare'; reason = 'Зеркальный номер';
+    }
+    const finalVal = (customVal && Number(customVal) > 0) ? Math.round(Number(customVal)) : autoVal;
+    const rmKeys = typeof RARITY_META !== 'undefined' ? Object.keys(RARITY_META) : [];
+    if (rmKeys.length && !rmKeys.includes(rarity)) {
+      rarity = rmKeys.includes('epic') ? 'epic' : rmKeys.includes('rare') ? 'rare' : rmKeys[0];
+    }
+    return {
+      id: (state.nextId ? state.nextId++ : Date.now()),
+      l1, num, l2, l3, reg, text,
+      code: text,
+      rarity,
+      value: finalVal,
+      rubValue: finalVal * 90,
+      askPrice: finalVal,
+      reason
+    };
+  }
+
+  function grantCarObjToGarage(sel) {
+    if (!sel) return null;
+    if (state.garage.length >= state.maxSlots) state.maxSlots = state.garage.length + 1;
+    const serial = sel.tag ? `ADM-${String(Math.floor(1000 + Math.random() * 9000))}` : undefined;
+    const newCar = {
+      id: state.nextId++,
+      brand: sel.brand, model: sel.model, body: sel.body || 'supercar', tier: 4, year: 2024, mileage: 10,
+      basePrice: Number(sel.price) || 100000, color: sel.color || '#0f172a', colorName: sel.colorName || 'Obsidian Black',
+      origColor: sel.color || '#0f172a', repainted: false,
+      bodyCond: 100, engineCond: 100, interiorCond: 100, wash: 100, defects: [],
+      inspected: true, paintChecked: true, tuning: { spoiler: true, tint: true, rims: true },
+      listed: false, listPrice: 0, boughtPrice: 0, invested: 0, exactPhoto: sel.photo || 'supercar',
+      plate: genPlate(), vin: genVIN(sel.brand), owners: 1, fuel: 'Бензин', gearbox: 'Автомат',
+      engineVol: sel.engineVol || '4.0 V8', trim: sel.tag || 'ADMIN GRANT', accidents: 'Без ДТП',
+      serviceHistory: 'Выдано OWNER', collectionTag: sel.tag || undefined, serialNumber: serial
+    };
+    state.garage.unshift(newCar);
+    return newCar;
+  }
+
   function openAdminPanel(mode = 'LOCAL', sbSession = null, activeAdmTab = 'players') {
     ensureAdminState();
     const myPlayer = {
@@ -9492,68 +9928,242 @@ button[class*="bg-slate-800"]:not(.tab-btn):hover{background:rgba(255,255,255,.1
       isSelf: true
     };
     const allPlayers = [myPlayer, ...state.adminPlayers];
-    const allGrantCars = [
+    if (!allPlayers.some(p => p.id === _admSelectedPlayerId)) _admSelectedPlayerId = 'USR-0001';
+    const selPlayer = allPlayers.find(p => p.id === _admSelectedPlayerId) || myPlayer;
+
+    const getPlayerById = (pid) => pid === 'USR-0001' ? myPlayer : state.adminPlayers.find(x => x.id === pid);
+    const playerSelectHtml = (idAttr) => `
+      <select id="${idAttr}" class="w-full px-3 py-2 rounded-xl bg-black border border-zinc-700 text-white text-xs font-bold outline-none focus:border-amber-400">
+        ${allPlayers.map(p => `<option value="${p.id}" ${p.id === selPlayer.id ? 'selected' : ''}>${p.online ? '🟢' : '⚪'} ${p.name} (${p.id}) — ${fmtMoney(p.balance)}</option>`).join('')}
+      </select>`;
+
+    const _rawGrantCars = [
       ...CAR_MODELS.map(m => ({ label: `[РЫНОК] ${m.brand} ${m.model}`, brand: m.brand, model: m.model, body: m.body, price: m.basePrice, photo: m.exactPhoto, engineVol: m.engineVol, color: m.exactColor, colorName: m.exactColorName, tag: null })),
       ...(typeof MANSORY_MODELS !== 'undefined' ? MANSORY_MODELS.map(m => ({ label: `[MANSORY] ${m.brand} ${m.model}`, brand: m.brand, model: m.model, body: m.body, price: m.dealerEst, photo: m.exactPhoto, engineVol: m.engineVol, color: m.exactColor, colorName: m.exactColorName, tag: 'MANSORY' })) : []),
       ...(typeof BLACK_LABEL_POOL !== 'undefined' ? BLACK_LABEL_POOL.map(m => ({ label: `[BLACK LABEL] ${m.brand} ${m.model}`, brand: m.brand, model: m.model, body: m.body, price: m.price, photo: m.photo, engineVol: m.engineVol, color: m.color, colorName: m.colorName, tag: 'BLACK LABEL LIMITED' })) : []),
       ...(typeof ULTIMATE_POOL !== 'undefined' ? ULTIMATE_POOL.map(m => ({ label: `[LIMITED] ${m.brand} ${m.model}`, brand: m.brand, model: m.model, body: m.body, price: m.price, photo: m.photo, engineVol: m.engineVol, color: m.color, colorName: m.colorName, tag: 'LIMITED' })) : [])
     ];
+    const _seenCarKeys = new Set();
+    const allGrantCars = _rawGrantCars.filter(c => {
+      const k = (c.brand + ' ' + c.model).toLowerCase();
+      if (_seenCarKeys.has(k)) return false;
+      _seenCarKeys.add(k);
+      return true;
+    });
 
     const turnover = (state.history || []).reduce((acc, h) => acc + Math.abs(h.sellPrice || h.profit || 0), 0);
+
+    const renderLogCard = (l) => {
+      const badgeCls = l.dir === 'give'
+        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/35'
+        : l.dir === 'take'
+        ? 'bg-rose-500/20 text-rose-300 border-rose-500/35'
+        : 'bg-amber-500/15 text-amber-300 border-amber-500/30';
+      const dirIcon = l.dir === 'give' ? '➕' : l.dir === 'take' ? '➖' : '⚡';
+      return `
+        <div class="adm-log-row p-2.5 rounded-xl bg-black/85 border border-zinc-800 text-[10px] space-y-1"
+             data-cat="${l.cat || 'other'}"
+             data-q="${((l.action || '') + ' ' + (l.target || '') + ' ' + (l.amount || '') + ' ' + (l.reason || '') + ' ' + (l.actor || '')).toLowerCase()}">
+          <div class="flex items-center justify-between gap-2">
+            <span class="px-1.5 py-0.5 rounded-md border font-black ${badgeCls}">${dirIcon} ${l.action}</span>
+            <span class="text-zinc-500 font-mono shrink-0">${l.time}</span>
+          </div>
+          <div class="text-zinc-200 flex flex-wrap items-center gap-x-1.5">
+            <span class="text-zinc-400">Игрок/Цель:</span> <b class="text-white">${l.target}</b>
+            <span class="text-zinc-600">·</span>
+            <b class="${l.dir === 'give' ? 'text-emerald-300' : l.dir === 'take' ? 'text-rose-300' : 'text-amber-300'}">${l.amount}</b>
+          </div>
+          <div class="text-zinc-400 flex items-center justify-between gap-2">
+            <span class="truncate">💬 ${l.reason}</span>
+            <span class="text-[9px] text-zinc-600 shrink-0">${l.actor || 'OWNER'}</span>
+          </div>
+        </div>`;
+    };
 
     let bodyHtml = '';
     if (activeAdmTab === 'players') {
       bodyHtml = `
-        <input id="adm-search" type="text" placeholder="Поиск по нику или ID (USR-...)..." class="w-full px-3 py-2 rounded-xl bg-black border border-zinc-700 text-xs text-white outline-none focus:border-amber-400" />
+        <div class="flex gap-1.5">
+          <input id="adm-search" type="text" placeholder="Поиск по нику или ID (USR-...)..." class="flex-1 px-3 py-2 rounded-xl bg-black border border-zinc-700 text-xs text-white outline-none focus:border-amber-400" />
+          <button id="btn-adm-sync-sb" title="Загрузить зарегистрированных из Supabase" class="px-2.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-black shrink-0">🔄</button>
+          <button id="btn-adm-sql" title="SQL-код для таблицы регистраций в Supabase" class="px-2.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-600 text-amber-300 text-[11px] font-black shrink-0">SQL</button>
+          <button id="btn-adm-add-player" class="px-2.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-black shrink-0">+ Игрок</button>
+        </div>
         <div id="adm-players-list" class="space-y-2 max-h-72 overflow-y-auto scroll-thin pr-1">
           ${allPlayers.map(p => `
-            <div class="adm-pl-row rounded-xl p-3 bg-black/80 border border-zinc-800 flex items-center justify-between gap-2 text-xs" data-q="${(p.name + ' ' + p.id).toLowerCase()}">
+            <div class="adm-pl-row rounded-xl p-3 bg-black/80 border ${p.id === selPlayer.id ? 'border-amber-400/60' : 'border-zinc-800'} flex items-center justify-between gap-2 text-xs" data-q="${(p.name + ' ' + p.id).toLowerCase()}">
               <div class="min-w-0">
-                <div class="font-black text-white flex items-center gap-1.5">
+                <div class="font-black text-white flex items-center gap-1.5 flex-wrap">
                   <span class="w-2 h-2 rounded-full ${p.online ? 'bg-emerald-400' : 'bg-zinc-600'}"></span>
-                  <span>${p.name}</span>
+                  <span>${p.name}${p.isSelf ? ' <span class="text-amber-300 text-[10px]">(ты)</span>' : ''}</span>
                   <span class="text-[10px] font-mono text-zinc-500">${p.id}</span>
                   ${p.banned ? '<span class="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[9px]">BAN</span>' : ''}
                 </div>
-                <div class="text-[11px] text-zinc-400 mt-0.5">Баланс: <b class="text-emerald-400">${fmtMoney(p.balance)}</b> · Авто: ${p.cars} · Сделок: ${p.deals}</div>
+                <div class="text-[11px] text-zinc-400 mt-0.5">Баланс: <b class="text-emerald-400">${fmtMoney(p.balance)}</b> · Авто: ${p.cars} · Сделок: ${p.deals}${p.registeredAt ? ` · <span class="text-sky-300">Рег: ${p.registeredAt}</span>` : ''}</div>
               </div>
-              <button data-adm-ban="${p.id}" class="px-2.5 py-1.5 rounded-lg ${p.banned ? 'bg-emerald-600/30 text-emerald-300' : 'bg-rose-600/30 text-rose-300'} text-[10px] font-bold shrink-0">
-                ${p.banned ? 'Разбан' : 'Бан'}
-              </button>
+              <div class="flex items-center gap-1 shrink-0">
+                <button data-adm-manage="${p.id}" class="px-2 py-1.5 rounded-lg bg-amber-500/20 border border-amber-400/40 text-amber-300 text-[10px] font-bold">Выдать</button>
+                <button data-adm-ban="${p.id}" class="px-2 py-1.5 rounded-lg ${p.banned ? 'bg-emerald-600/30 text-emerald-300' : 'bg-rose-600/30 text-rose-300'} text-[10px] font-bold">
+                  ${p.banned ? 'Разбан' : 'Бан'}
+                </button>
+                ${!p.isSelf ? `<button data-adm-del-pl="${p.id}" title="Удалить из списка" class="px-1.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-rose-900/60 text-zinc-400 hover:text-rose-300 text-[10px] font-bold">✕</button>` : ''}
+              </div>
             </div>
           `).join('')}
         </div>`;
+    } else if (activeAdmTab === 'grant') {
+      bodyHtml = `
+        <div class="space-y-2.5 text-xs max-h-80 overflow-y-auto scroll-thin pr-1">
+          <div class="space-y-1">
+            <div class="text-[10px] text-zinc-400 font-bold uppercase">Кому выдать / у кого забрать</div>
+            ${playerSelectHtml('adm-grant-player')}
+          </div>
+
+          <div class="p-2.5 rounded-xl bg-black/80 border border-amber-500/30 space-y-2">
+            <div class="font-black text-emerald-300 text-[11px]">📦 Выбери предмет для выдачи</div>
+            <select id="adm-preset-item" class="w-full px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-700 text-white text-xs font-bold outline-none focus:border-amber-400">
+              <optgroup label="💰 Деньги и бонусы">
+                <option value="money:50000">💰 Бонус $50 000</option>
+                <option value="money:500000">💰 VIP-пакет $500 000</option>
+                <option value="money:5000000">💎 Миллионер $5 000 000</option>
+              </optgroup>
+              <optgroup label="🚗 Эксклюзивные авто">
+                <option value="car:Bugatti Chiron Super Sport 300+">🏎 Bugatti Chiron Super Sport 300+</option>
+                <option value="car:Bugatti Bolide">🏎 Bugatti Bolide</option>
+                <option value="car:Bugatti La Voiture Noire">🏎 Bugatti La Voiture Noire</option>
+                <option value="car:Rolls-Royce Cullinan">🚙 Rolls-Royce Cullinan</option>
+                <option value="car:Mercedes-AMG G 63">🚙 Mercedes-AMG G 63</option>
+                <option value="car:Lamborghini Urus">🚙 Lamborghini Urus</option>
+                <option value="car:Lamborghini Huracan EVO">🏎 Lamborghini Huracan EVO</option>
+              </optgroup>
+              <optgroup label="🔢 Блатные номера (с ценой!)">
+                <option value="plate:А777АА77:185000">🔢 А777АА 77 ($185 000)</option>
+                <option value="plate:В999ВВ99:185000">🔢 В999ВВ 99 ($185 000)</option>
+                <option value="plate:О001ОО77:75000">🔢 О001ОО 77 ($75 000)</option>
+                <option value="plate:М888ММ77:185000">🔢 М888ММ 77 ($185 000)</option>
+              </optgroup>
+              <optgroup label="🏠 Гараж и статус">
+                <option value="slot:1">🏠 +1 слот гаража</option>
+                <option value="slot:3">🏠 +3 слота гаража</option>
+                <option value="wanted:0">👮 Снять весь розыск (0★)</option>
+                <option value="item:Обычный контейнер">📦 Обычный контейнер</option>
+                <option value="item:Премиум контейнер">📦 Премиум контейнер</option>
+                <option value="item:Black Label контейнер">🎁 Black Label контейнер</option>
+                <option value="item:Stage 3 Тюнинг-кит">⚙️ Stage 3 Тюнинг-кит</option>
+                <option value="item:VIP-статус OWNER">👑 VIP-статус OWNER</option>
+              </optgroup>
+            </select>
+            <div class="grid grid-cols-2 gap-2">
+              <button data-adm-preset="give" class="py-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:brightness-110 text-slate-950 font-black active:scale-95">➕ Выдать выбранное</button>
+              <button data-adm-preset="take" class="py-2 rounded-xl bg-rose-600/80 hover:bg-rose-600 text-white font-black active:scale-95">➖ Забрать</button>
+            </div>
+          </div>
+
+          <div class="p-2.5 rounded-xl bg-black/80 border border-zinc-800 space-y-2">
+            <div class="font-black text-amber-300 text-[11px]">🎁 Свой предмет / бонус / услуга</div>
+            <input id="adm-custom-item" type="text" placeholder="Название (например: VIP статус, Bugatti, Кейс, Ключи)..." class="w-full px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-700 text-white outline-none focus:border-amber-400" />
+            <div class="grid grid-cols-2 gap-1.5">
+              <input id="adm-custom-qty" type="number" min="1" value="1" placeholder="Кол-во" class="px-3 py-1.5 rounded-xl bg-zinc-950 border border-zinc-700 text-white font-bold outline-none" />
+              <input id="adm-custom-reason" type="text" value="Решение OWNER" placeholder="Комментарий для логов" class="px-3 py-1.5 rounded-xl bg-zinc-950 border border-zinc-700 text-white outline-none" />
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <button data-adm-custom="give" class="py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black active:scale-95">➕ Выдать</button>
+              <button data-adm-custom="take" class="py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-black active:scale-95">➖ Забрать</button>
+            </div>
+          </div>
+
+          <div class="p-2.5 rounded-xl bg-black/80 border border-zinc-800 space-y-2">
+            <div class="font-black text-sky-300 text-[11px]">⚡ Быстрые действия</div>
+            <div class="grid grid-cols-2 gap-1.5">
+              <button data-adm-quick="slots_add" class="py-2 rounded-xl bg-sky-500/20 border border-sky-400/40 text-sky-200 font-bold">+1 слот гаража</button>
+              <button data-adm-quick="slots_sub" class="py-2 rounded-xl bg-rose-500/20 border border-rose-400/40 text-rose-200 font-bold">−1 слот гаража</button>
+              <button data-adm-quick="wanted_clear" class="py-2 rounded-xl bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 font-bold">Снять розыск (0★)</button>
+              <button data-adm-quick="wanted_add" class="py-2 rounded-xl bg-amber-500/20 border border-amber-400/40 text-amber-200 font-bold">Добавить +1★</button>
+            </div>
+            <div class="flex gap-1.5">
+              <input id="adm-plate-inp" type="text" placeholder="Номер (напр. А777АА77)" class="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-zinc-950 border border-zinc-700 text-white uppercase outline-none" />
+              <input id="adm-plate-val" type="number" min="1000" step="1000" placeholder="Цена $ (авто)" class="w-28 px-2 py-1.5 rounded-xl bg-zinc-950 border border-zinc-700 text-emerald-300 font-bold outline-none" />
+              <button id="btn-adm-give-plate" class="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-black shrink-0">+ Номер</button>
+            </div>
+          </div>
+        </div>`;
     } else if (activeAdmTab === 'economy') {
       bodyHtml = `
-        <div class="space-y-3 text-xs">
-          <div class="p-3 rounded-xl bg-black/80 border border-zinc-800 flex items-center justify-between">
-            <span class="text-zinc-400">Текущий баланс (${myPlayer.name}):</span>
-            <b class="text-emerald-400 text-sm">${fmtMoney(state.money)}</b>
+        <div class="space-y-2.5 text-xs">
+          <div class="space-y-1">
+            <div class="text-[10px] text-zinc-400 font-bold uppercase">Игрок</div>
+            ${playerSelectHtml('adm-eco-player')}
+          </div>
+          <div class="p-2.5 rounded-xl bg-black/80 border border-zinc-800 flex items-center justify-between">
+            <span class="text-zinc-400">Текущий баланс (${selPlayer.name}):</span>
+            <b class="text-emerald-400 text-sm tabular-nums">${fmtMoney(selPlayer.balance)}</b>
           </div>
           <input id="adm-eco-amt" type="number" min="0" value="1000000" placeholder="Сумма ($)" class="w-full px-3 py-2 rounded-xl bg-black border border-zinc-700 text-white font-bold outline-none" />
+          <div class="grid grid-cols-4 gap-1.5">
+            <button data-adm-amt-chip="10000" class="py-1 rounded-lg bg-zinc-900 border border-zinc-700 text-zinc-300 font-bold">$10K</button>
+            <button data-adm-amt-chip="100000" class="py-1 rounded-lg bg-zinc-900 border border-zinc-700 text-zinc-300 font-bold">$100K</button>
+            <button data-adm-amt-chip="1000000" class="py-1 rounded-lg bg-zinc-900 border border-zinc-700 text-amber-300 font-bold">$1M</button>
+            <button data-adm-amt-chip="10000000" class="py-1 rounded-lg bg-zinc-900 border border-zinc-700 text-emerald-300 font-bold">$10M</button>
+          </div>
           <input id="adm-eco-reason" type="text" placeholder="Причина изменения (обязательно)" value="Выдача OWNER" class="w-full px-3 py-2 rounded-xl bg-black border border-zinc-700 text-white outline-none" />
           <div class="grid grid-cols-3 gap-2">
             <button data-adm-eco="add" class="py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black">+ Выдать</button>
-            <button data-adm-eco="sub" class="py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-black">- Забрать</button>
+            <button data-adm-eco="sub" class="py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-black">− Забрать</button>
             <button data-adm-eco="set" class="py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-black">= Задать</button>
           </div>
         </div>`;
     } else if (activeAdmTab === 'cars') {
       bodyHtml = `
-        <div class="space-y-3 text-xs">
+        <div class="space-y-2.5 text-xs">
+          <div class="space-y-1">
+            <div class="text-[10px] text-zinc-400 font-bold uppercase">Кому выдать автомобиль</div>
+            ${playerSelectHtml('adm-car-player')}
+          </div>
+          <input id="adm-car-search" type="text" placeholder="Поиск авто (напр. бугатти, широн, ламб, гелик, m5)..." class="w-full px-3 py-2 rounded-xl bg-black border border-zinc-700 text-white outline-none focus:border-amber-400" />
           <select id="adm-car-sel" class="w-full px-3 py-2.5 rounded-xl bg-black border border-zinc-700 text-white outline-none">
             ${allGrantCars.map((c, i) => `<option value="${i}">${c.label} — ${fmtMoney(c.price)}</option>`).join('')}
           </select>
-          <button id="btn-adm-grant-car" class="w-full py-2.5 rounded-xl bg-gradient-to-r from-amber-400 to-yellow-600 text-black font-black active:scale-95">
-            🚗 Выдать выбранный автомобиль в гараж
-          </button>
-          <div class="max-h-48 overflow-y-auto scroll-thin space-y-1.5 pt-1 border-t border-zinc-800">
+          <div class="grid grid-cols-2 gap-2">
+            <button id="btn-adm-grant-car" class="py-2.5 rounded-xl bg-gradient-to-r from-amber-400 to-yellow-600 text-black font-black active:scale-95">🚗 Выдать авто</button>
+            <button id="btn-adm-take-car" class="py-2.5 rounded-xl bg-rose-600/80 hover:bg-rose-600 text-white font-black active:scale-95">🗑 Забрать авто</button>
+          </div>
+          <div class="max-h-44 overflow-y-auto scroll-thin space-y-1.5 pt-1 border-t border-zinc-800">
+            <div class="text-[10px] text-zinc-400 font-bold">Твой гараж (${state.garage.length})</div>
             ${state.garage.length ? state.garage.map(c => `
               <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-black/80 border border-zinc-800">
                 <span class="truncate text-white font-bold">${c.brand} ${c.model} ${c.collectionTag ? `<span class="text-amber-300">[${c.collectionTag}]</span>` : ''}</span>
-                <button data-adm-del-car="${c.id}" class="px-2 py-1 rounded bg-rose-600/30 text-rose-300 font-bold shrink-0">Удалить</button>
+                <button data-adm-del-car="${c.id}" class="px-2 py-1 rounded bg-rose-600/30 text-rose-300 font-bold shrink-0">Забрать</button>
               </div>
-            `).join('') : '<div class="text-zinc-500 text-center py-4">Гараж пуст</div>'}
+            `).join('') : '<div class="text-zinc-500 text-center py-3">Гараж пуст</div>'}
+          </div>
+        </div>`;
+    } else if (activeAdmTab === 'logs') {
+      bodyHtml = `
+        <div class="space-y-2 text-xs">
+          <div class="flex gap-1.5">
+            <input id="adm-log-search" type="text" placeholder="Поиск по логам (ник, сумма, причина)..." class="flex-1 px-3 py-1.5 rounded-xl bg-black border border-zinc-700 text-white outline-none focus:border-amber-400" />
+            <button id="btn-adm-sync-sb-log" title="Загрузить регистрации из Supabase" class="px-2.5 py-1.5 rounded-xl bg-sky-600/80 hover:bg-sky-500 text-white font-bold shrink-0">🔄</button>
+            <button id="btn-adm-sql-log" title="SQL-код для Supabase" class="px-2 py-1.5 rounded-xl bg-zinc-900 border border-zinc-700 text-amber-300 font-bold shrink-0">SQL</button>
+            <button id="btn-adm-log-copy" title="Копировать логи" class="px-2.5 py-1.5 rounded-xl bg-zinc-900 border border-zinc-700 text-zinc-200 font-bold shrink-0">📋</button>
+            <button id="btn-adm-log-export" title="Скачать JSON" class="px-2.5 py-1.5 rounded-xl bg-zinc-900 border border-zinc-700 text-sky-300 font-bold shrink-0">⬇</button>
+            <button id="btn-adm-log-clear" title="Очистить логи" class="px-2.5 py-1.5 rounded-xl bg-rose-950 border border-rose-500/40 text-rose-300 font-bold shrink-0">🗑</button>
+          </div>
+          <div class="flex gap-1 overflow-x-auto scroll-thin pb-0.5">
+            ${[
+              ['all', `Все (${state.adminAuditLogs.length})`],
+              ['auth', '👤 Входы / Рег.'],
+              ['money', '💰 Деньги'],
+              ['car', '🚗 Авто'],
+              ['item', '🎁 Предметы'],
+              ['mod', '🛡️ Модерация']
+            ].map(([k, lbl]) => `
+              <button data-adm-lf="${k}" class="px-2 py-1 rounded-lg text-[10px] font-bold shrink-0 ${_admLogFilter === k ? 'bg-amber-500 text-black' : 'bg-zinc-900 text-zinc-400 border border-zinc-800'}">${lbl}</button>
+            `).join('')}
+          </div>
+          <div id="adm-logs-container" class="max-h-64 overflow-y-auto scroll-thin space-y-1.5 pr-1">
+            ${state.adminAuditLogs.length
+              ? state.adminAuditLogs.map(renderLogCard).join('')
+              : '<div class="text-zinc-500 text-center py-8">Журнал действий пока пуст.<br>Любая выдача, списание, авто или бан попадут сюда!</div>'}
           </div>
         </div>`;
     } else if (activeAdmTab === 'mod') {
@@ -9585,17 +10195,10 @@ button[class*="bg-slate-800"]:not(.tab-btn):hover{background:rgba(255,255,255,.1
             <div class="p-2.5 rounded-xl bg-black border border-zinc-800"><div class="text-zinc-400 text-[10px]">Онлайн</div><div class="text-base font-black text-emerald-400">${allPlayers.filter(x => x.online).length}</div></div>
             <div class="p-2.5 rounded-xl bg-black border border-zinc-800"><div class="text-zinc-400 text-[10px]">Авто в гараже</div><div class="text-base font-black text-amber-300">${state.garage.length}</div></div>
             <div class="p-2.5 rounded-xl bg-black border border-zinc-800"><div class="text-zinc-400 text-[10px]">Сделок</div><div class="text-base font-black text-sky-300">${(state.history || []).length}</div></div>
-            <div class="p-2.5 rounded-xl bg-black border border-zinc-800 col-span-2"><div class="text-zinc-400 text-[10px]">Оборот рынка</div><div class="text-base font-black text-emerald-400">${fmtMoney(turnover)}</div></div>
+            <div class="p-2.5 rounded-xl bg-black border border-zinc-800"><div class="text-zinc-400 text-[10px]">Записей в логах</div><div class="text-base font-black text-fuchsia-300">${state.adminAuditLogs.length}</div></div>
+            <div class="p-2.5 rounded-xl bg-black border border-zinc-800"><div class="text-zinc-400 text-[10px]">Оборот рынка</div><div class="text-base font-black text-emerald-400">${fmtMoney(turnover)}</div></div>
           </div>
-          <div class="font-bold text-amber-300 pt-1">Журнал действий OWNER (${state.adminAuditLogs.length})</div>
-          <div class="max-h-48 overflow-y-auto scroll-thin space-y-1.5 pr-1">
-            ${state.adminAuditLogs.length ? state.adminAuditLogs.map(l => `
-              <div class="p-2 rounded-lg bg-black/80 border border-zinc-800 text-[10px]">
-                <div class="flex justify-between"><b class="text-amber-300">${l.action}</b><span class="text-zinc-500">${l.time}</span></div>
-                <div class="text-zinc-300">${l.target} · ${l.amount} · ${l.reason}</div>
-              </div>
-            `).join('') : '<div class="text-zinc-500 text-center py-3">Журнал пока пуст</div>'}
-          </div>
+          <button data-adm-tab="logs" class="w-full py-2.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-300 font-black">📜 Открыть полный журнал логов</button>
         </div>`;
     }
 
@@ -9614,10 +10217,12 @@ button[class*="bg-slate-800"]:not(.tab-btn):hover{background:rgba(255,255,255,.1
         <div class="flex gap-1.5 overflow-x-auto scroll-thin pb-1">
           ${[
             ['players', '👥 Игроки'],
-            ['economy', '💰 Экономика'],
+            ['grant', '🎁 Выдача'],
+            ['economy', '💰 Деньги'],
             ['cars', '🚗 Авто'],
-            ['mod', '🛡️ Модерация'],
-            ['stats', '📊 Статистика']
+            ['logs', `📜 Логи (${state.adminAuditLogs.length})`],
+            ['mod', '🛡️ Модер.'],
+            ['stats', '📊 Статы']
           ].map(([k, lbl]) => `
             <button data-adm-tab="${k}" class="px-2.5 py-1.5 rounded-xl text-[11px] font-bold shrink-0 ${activeAdmTab === k ? 'bg-amber-500 text-black' : 'bg-zinc-900 text-zinc-300 border border-zinc-700'}">${lbl}</button>
           `).join('')}
@@ -9633,6 +10238,15 @@ button[class*="bg-slate-800"]:not(.tab-btn):hover{background:rgba(255,255,255,.1
       openAdminPanel(mode, sbSession, b.dataset.admTab);
     }));
 
+    // Sync selected player dropdowns
+    ['adm-eco-player', 'adm-car-player', 'adm-grant-player'].forEach(id => {
+      document.getElementById(id)?.addEventListener('change', (e) => {
+        _admSelectedPlayerId = e.target.value;
+        openAdminPanel(mode, sbSession, activeAdmTab);
+      });
+    });
+
+    // Players search + quick add + manage
     const search = document.getElementById('adm-search');
     if (search) {
       search.addEventListener('input', () => {
@@ -9642,75 +10256,411 @@ button[class*="bg-slate-800"]:not(.tab-btn):hover{background:rgba(255,255,255,.1
         });
       });
     }
+    const openSqlModal = () => {
+      openModal(`
+        <div class="space-y-3 text-xs">
+          <div class="flex items-center justify-between">
+            <h3 class="text-base font-black text-amber-300">⚙️ SQL для таблицы регистраций (Supabase)</h3>
+            <button id="btn-sql-close" class="text-zinc-400 hover:text-white text-2xl leading-none">&times;</button>
+          </div>
+          <p class="text-zinc-300">Открой в Supabase раздел <b>SQL Editor → New Query</b>, вставь код ниже и нажми <b>Run</b>. После этого все регистрации и входы будут отображаться в <b>Игроки</b> и <b>Логи</b> со всех устройств!</p>
+          <textarea readonly class="w-full h-56 p-2.5 rounded-xl bg-black border border-zinc-700 text-[10px] font-mono text-emerald-300 outline-none select-all">${REGISTRY_SQL_SNIPPET}</textarea>
+          <div class="grid grid-cols-2 gap-2">
+            <button id="btn-sql-copy" class="py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-black">📋 Скопировать SQL</button>
+            <button id="btn-sql-back" class="py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-white font-bold">← Назад в панель</button>
+          </div>
+        </div>
+      `);
+      document.getElementById('btn-sql-close')?.addEventListener('click', closeModal);
+      document.getElementById('btn-sql-back')?.addEventListener('click', () => openAdminPanel(mode, sbSession, activeAdmTab));
+      document.getElementById('btn-sql-copy')?.addEventListener('click', () => {
+        navigator.clipboard?.writeText(REGISTRY_SQL_SNIPPET).then(() => toast('📋 SQL скопирован!', 'ok')).catch(() => toast('Выдели и скопируй вручную', 'warn'));
+      });
+    };
+    document.getElementById('btn-adm-sql')?.addEventListener('click', openSqlModal);
+    document.getElementById('btn-adm-sql-log')?.addEventListener('click', openSqlModal);
+    const doSyncSb = async () => {
+      sfx.click();
+      const ok = await syncPlayersFromSupabase();
+      if (ok) openAdminPanel(mode, sbSession, activeAdmTab);
+    };
+    document.getElementById('btn-adm-sync-sb')?.addEventListener('click', doSyncSb);
+    document.getElementById('btn-adm-sync-sb-log')?.addEventListener('click', doSyncSb);
+    document.getElementById('btn-adm-add-player')?.addEventListener('click', () => {
+      const nick = prompt('Введи ник игрока для добавления в список управления:');
+      if (!nick || !nick.trim()) return;
+      const newId = 'USR-' + Math.floor(1005 + Math.random() * 8990);
+      state.adminPlayers.push({ id: newId, name: nick.trim(), balance: 10000, online: true, banned: false, cars: 0, deals: 0 });
+      _admSelectedPlayerId = newId;
+      logAdminAction('ADD_PLAYER', `${nick.trim()} (${newId})`, null, 'Добавлен в панель OWNER', 'mod', 'neutral');
+      sfx.buy();
+      toast(`Игрок ${nick.trim()} добавлен (${newId})`, 'ok');
+      openAdminPanel(mode, sbSession, 'players');
+    });
+    document.querySelectorAll('[data-adm-manage]').forEach(b => b.addEventListener('click', () => {
+      _admSelectedPlayerId = b.dataset.admManage;
+      sfx.click();
+      openAdminPanel(mode, sbSession, 'grant');
+    }));
 
+    // Remove duplicate / unwanted player from list
+    document.querySelectorAll('[data-adm-del-pl]').forEach(b => b.addEventListener('click', () => {
+      const pid = b.dataset.admDelPl;
+      const p = state.adminPlayers.find(x => x.id === pid);
+      state.adminPlayers = state.adminPlayers.filter(x => x.id !== pid);
+      if (p) logAdminAction('REMOVE_PLAYER', `${p.name} (${pid})`, null, 'Удалён из списка OWNER', 'mod', 'take');
+      if (_admSelectedPlayerId === pid) _admSelectedPlayerId = 'USR-0001';
+      saveState(); sfx.click();
+      openAdminPanel(mode, sbSession, 'players');
+    }));
+
+    // Preset Item Grant / Take ("выбор че выдать")
+    document.querySelectorAll('[data-adm-preset]').forEach(b => b.addEventListener('click', () => {
+      const pid = document.getElementById('adm-grant-player')?.value || _admSelectedPlayerId;
+      const targetPl = getPlayerById(pid) || myPlayer;
+      const raw = document.getElementById('adm-preset-item')?.value || '';
+      const dir = b.dataset.admPreset; // 'give' | 'take'
+      const parts = raw.split(':');
+      const kind = parts[0];
+      const val = parts[1];
+      const extra = parts[2];
+
+      if (kind === 'money') {
+        const amt = Number(val) || 0;
+        if (targetPl.isSelf) {
+          if (dir === 'give') state.money += amt;
+          else state.money = Math.max(0, state.money - amt);
+        } else {
+          if (dir === 'give') targetPl.balance += amt;
+          else targetPl.balance = Math.max(0, targetPl.balance - amt);
+          sendOnlineGrant(targetPl, dir === 'give' ? 'money_add' : 'money_sub', amt, {}, 'Выдача из набора OWNER');
+        }
+        logAdminAction(dir === 'give' ? 'ВЫДАЧА ДЕНЕГ' : 'СПИСАНИЕ ДЕНЕГ', `${targetPl.name} (${targetPl.id})`, amt, 'Набор OWNER', 'money', dir);
+        sfx[dir === 'give' ? 'cash' : 'error']();
+        toast(`${dir === 'give' ? '💰 Выдано' : '💸 Списано'}: ${fmtMoney(amt)} → ${targetPl.name}`, dir === 'give' ? 'ok' : 'warn');
+      } else if (kind === 'car') {
+        const matched = allGrantCars.find(c => (c.brand + ' ' + c.model).toLowerCase().includes(val.toLowerCase()));
+        if (!matched) { toast('Авто не найдено в каталоге', 'err'); return; }
+        if (dir === 'give') {
+          if (targetPl.isSelf) grantCarObjToGarage(matched);
+          else {
+            targetPl.cars = (targetPl.cars || 0) + 1;
+            sendOnlineGrant(targetPl, 'car_add', matched.price, {
+              brand: matched.brand, model: matched.model, body: matched.body, price: matched.price,
+              photo: matched.photo, engineVol: matched.engineVol, color: matched.color, colorName: matched.colorName, tag: matched.tag || null
+            }, 'Выдача из набора OWNER');
+          }
+          logAdminAction('ВЫДАЧА АВТО', `${targetPl.name} (${targetPl.id})`, `${matched.brand} ${matched.model}`, 'Набор OWNER', 'car', 'give');
+          sfx.upgrade();
+          toast(`🚗 Выдана: ${matched.brand} ${matched.model} → ${targetPl.name}`, 'ok');
+        } else {
+          if (targetPl.isSelf) {
+            const idx = state.garage.findIndex(c => c.brand === matched.brand && c.model === matched.model);
+            if (idx >= 0) state.garage.splice(idx, 1);
+          } else {
+            if (targetPl.cars > 0) targetPl.cars -= 1;
+            sendOnlineGrant(targetPl, 'car_take', 0, { brand: matched.brand, model: matched.model }, 'Изъятие OWNER');
+          }
+          logAdminAction('ЗАБРАЛ АВТО', `${targetPl.name} (${targetPl.id})`, `${matched.brand} ${matched.model}`, 'Изъятие OWNER', 'car', 'take');
+          sfx.click();
+          toast(`🗑 Забрана: ${matched.brand} ${matched.model} у ${targetPl.name}`, 'warn');
+        }
+      } else if (kind === 'plate') {
+        const pVal = Number(extra) || 50000;
+        const pObj = buildGrantedPlate(val, pVal);
+        if (dir === 'give') {
+          if (targetPl.isSelf) {
+            if (!Array.isArray(state.myPlates)) state.myPlates = [];
+            state.myPlates.unshift(pObj);
+          } else {
+            sendOnlineGrant(targetPl, 'plate_add', pObj.value, { code: pObj.text, value: pObj.value }, 'Блатной номер OWNER');
+          }
+          logAdminAction('ВЫДАЧА НОМЕРА', `${targetPl.name} (${targetPl.id})`, `${pObj.text} (${fmtMoney(pObj.value)})`, 'Набор OWNER', 'item', 'give');
+          sfx.upgrade();
+          toast(`🔢 Номер ${pObj.text} (${fmtMoney(pObj.value)}) выдан → ${targetPl.name}`, 'ok');
+        } else {
+          if (targetPl.isSelf && Array.isArray(state.myPlates)) {
+            state.myPlates = state.myPlates.filter(x => (x.text || x.code) !== pObj.text);
+          }
+          logAdminAction('ЗАБРАЛ НОМЕР', `${targetPl.name} (${targetPl.id})`, pObj.text, 'Изъятие OWNER', 'item', 'take');
+          sfx.click();
+          toast(`🗑 Номер ${pObj.text} забран у ${targetPl.name}`, 'warn');
+        }
+      } else if (kind === 'slot') {
+        const qty = Number(val) || 1;
+        if (dir === 'give') {
+          if (targetPl.isSelf) state.maxSlots += qty;
+          else sendOnlineGrant(targetPl, 'slot_add', qty, {}, 'OWNER');
+          logAdminAction('ВЫДАЧА СЛОТОВ', targetPl.name, `+${qty} слот(а)`, 'Набор OWNER', 'item', 'give');
+          toast(`🏠 +${qty} слот(а) гаража → ${targetPl.name}`, 'ok');
+        } else {
+          if (targetPl.isSelf) state.maxSlots = Math.max(1, state.maxSlots - qty);
+          else sendOnlineGrant(targetPl, 'slot_sub', qty, {}, 'OWNER');
+          logAdminAction('ИЗЪЯТИЕ СЛОТОВ', targetPl.name, `−${qty} слот(а)`, 'Набор OWNER', 'item', 'take');
+          toast(`🏠 −${qty} слот(а) гаража → ${targetPl.name}`, 'warn');
+        }
+        sfx.click();
+      } else if (kind === 'wanted') {
+        if (targetPl.isSelf) state.wanted = 0;
+        else sendOnlineGrant(targetPl, 'wanted_clear', 0, {}, 'OWNER');
+        logAdminAction('СНЯТИЕ РОЗЫСКА', targetPl.name, '0★', 'Набор OWNER', 'mod', 'give');
+        sfx.buy();
+        toast(`👮 Розыск снят → ${targetPl.name}`, 'ok');
+      } else {
+        if (!targetPl.isSelf && dir === 'give') sendOnlineGrant(targetPl, 'item_note', 1, { item: val, qty: 1 }, 'Набор OWNER');
+        logAdminAction(dir === 'give' ? 'ВЫДАЧА ПРЕДМЕТА' : 'ЗАБРАЛ ПРЕДМЕТ', `${targetPl.name} (${targetPl.id})`, val, 'Набор OWNER', 'item', dir);
+        sfx[dir === 'give' ? 'upgrade' : 'click']();
+        toast(`${dir === 'give' ? '✅ Выдано' : '🗑 Забрано'}: ${val} → ${targetPl.name}`, dir === 'give' ? 'ok' : 'warn');
+      }
+      saveState(); renderAll();
+      openAdminPanel(mode, sbSession, 'grant');
+    }));
+
+    // Ban / Unban
     document.querySelectorAll('[data-adm-ban]').forEach(b => b.addEventListener('click', () => {
       const pid = b.dataset.admBan;
       if (pid === 'USR-0001') {
         state.isBanned = !state.isBanned;
-        logAdminAction(state.isBanned ? 'BAN' : 'UNBAN', myPlayer.name, null, 'Модерация OWNER');
+        logAdminAction(state.isBanned ? 'BAN' : 'UNBAN', myPlayer.name, null, 'Модерация OWNER', 'mod', state.isBanned ? 'take' : 'give');
       } else {
         const p = state.adminPlayers.find(x => x.id === pid);
         if (p) {
           p.banned = !p.banned;
-          logAdminAction(p.banned ? 'BAN' : 'UNBAN', p.name, null, 'Модерация OWNER');
+          logAdminAction(p.banned ? 'BAN' : 'UNBAN', p.name, null, 'Модерация OWNER', 'mod', p.banned ? 'take' : 'give');
         }
       }
       sfx.click();
       openAdminPanel(mode, sbSession, 'players');
     }));
 
+    // Economy: Give / Take / Set for SELECTED player
+    document.querySelectorAll('[data-adm-amt-chip]').forEach(c => c.addEventListener('click', () => {
+      const inp = document.getElementById('adm-eco-amt');
+      if (inp) inp.value = c.dataset.admAmtChip;
+      sfx.click();
+    }));
     document.querySelectorAll('[data-adm-eco]').forEach(b => b.addEventListener('click', () => {
+      const pid = document.getElementById('adm-eco-player')?.value || _admSelectedPlayerId;
+      const targetPl = getPlayerById(pid) || myPlayer;
       const amt = Math.max(0, Number(document.getElementById('adm-eco-amt').value) || 0);
       const reason = document.getElementById('adm-eco-reason').value.trim();
       if (!reason) { toast('Укажи причину изменения!', 'warn'); return; }
       const m = b.dataset.admEco;
-      if (m === 'add') state.money += amt;
-      else if (m === 'sub') state.money = Math.max(0, state.money - amt);
-      else state.money = amt;
-      logAdminAction('BALANCE_' + m.toUpperCase(), myPlayer.name, amt, reason);
+      if (targetPl.isSelf) {
+        if (m === 'add') state.money += amt;
+        else if (m === 'sub') state.money = Math.max(0, state.money - amt);
+        else state.money = amt;
+      } else {
+        if (m === 'add') targetPl.balance += amt;
+        else if (m === 'sub') targetPl.balance = Math.max(0, targetPl.balance - amt);
+        else targetPl.balance = amt;
+      }
+      const actionLabel = m === 'add' ? 'ВЫДАЧА ДЕНЕГ' : m === 'sub' ? 'СПИСАНИЕ ДЕНЕГ' : 'УСТАНОВКА БАЛАНСА';
+      logAdminAction(actionLabel, `${targetPl.name} (${targetPl.id})`, amt, reason, 'money', m === 'add' ? 'give' : m === 'sub' ? 'take' : 'neutral');
+      if (!targetPl.isSelf) {
+        sendOnlineGrant(targetPl, 'money_' + m, amt, {}, reason).then(ok => {
+          if (ok) toast(`🌐 Доставлено онлайн игроку ${targetPl.name}!`, 'ok');
+        });
+      }
       saveState(); renderHUD(); sfx.buy();
-      toast(`Баланс обновлён: ${fmtMoney(state.money)}`, 'ok');
+      toast(`${actionLabel}: ${targetPl.name} (${fmtMoney(amt)})`, 'ok');
       openAdminPanel(mode, sbSession, 'economy');
     }));
 
-    const grantBtn = document.getElementById('btn-adm-grant-car');
-    if (grantBtn) {
-      grantBtn.addEventListener('click', () => {
-        const sel = allGrantCars[Number(document.getElementById('adm-car-sel').value)];
-        if (!sel) return;
-        if (state.garage.length >= state.maxSlots) state.maxSlots = state.garage.length + 1;
-        const serial = sel.tag ? `ADM-${String(Math.floor(1000 + Math.random() * 9000))}` : undefined;
-        state.garage.unshift({
-          id: state.nextId++,
-          brand: sel.brand, model: sel.model, body: sel.body, tier: 4, year: 2024, mileage: 10,
-          basePrice: sel.price, color: sel.color, colorName: sel.colorName, origColor: sel.color, repainted: false,
-          bodyCond: 100, engineCond: 100, interiorCond: 100, wash: 100, defects: [],
-          inspected: true, paintChecked: true, tuning: { spoiler: true, tint: true, rims: true },
-          listed: false, listPrice: 0, boughtPrice: 0, invested: 0, exactPhoto: sel.photo,
-          plate: genPlate(), vin: genVIN(sel.brand), owners: 1, fuel: 'Бензин', gearbox: 'Автомат',
-          engineVol: sel.engineVol, trim: sel.tag || 'ADMIN GRANT', accidents: 'Без ДТП',
-          serviceHistory: 'Выдано OWNER', collectionTag: sel.tag || undefined, serialNumber: serial
-        });
-        logAdminAction('GRANT_CAR', `${sel.brand} ${sel.model}`, sel.price, 'Выдача авто OWNER');
+    // Grant tab: Custom Item / Quick Actions / License Plate
+    document.querySelectorAll('[data-adm-custom]').forEach(b => b.addEventListener('click', () => {
+      const pid = document.getElementById('adm-grant-player')?.value || _admSelectedPlayerId;
+      const targetPl = getPlayerById(pid) || myPlayer;
+      const item = document.getElementById('adm-custom-item')?.value.trim();
+      const qty = Math.max(1, Number(document.getElementById('adm-custom-qty')?.value) || 1);
+      const reason = document.getElementById('adm-custom-reason')?.value.trim() || 'Решение OWNER';
+      if (!item) { toast('Напиши название предмета или бонуса!', 'warn'); return; }
+      const dir = b.dataset.admCustom;
+      const nq = normalizeCarQuery(item);
+      const matchedCar = nq.length >= 2
+        ? allGrantCars.find(c => {
+            const full = (c.brand + ' ' + c.model).toLowerCase();
+            return full.includes(nq) || nq.split(' ').every(tok => full.includes(tok));
+          })
+        : null;
+      if (matchedCar && dir === 'give') {
+        if (targetPl.isSelf) {
+          for (let k = 0; k < Math.min(qty, 5); k++) grantCarObjToGarage(matchedCar);
+        } else {
+          targetPl.cars = (targetPl.cars || 0) + qty;
+          sendOnlineGrant(targetPl, 'car_add', matchedCar.price, {
+            brand: matchedCar.brand, model: matchedCar.model, body: matchedCar.body, price: matchedCar.price,
+            photo: matchedCar.photo, engineVol: matchedCar.engineVol, color: matchedCar.color, colorName: matchedCar.colorName, tag: matchedCar.tag || null
+          }, reason);
+        }
+        logAdminAction('ВЫДАЧА АВТО', `${targetPl.name} (${targetPl.id})`, `${matchedCar.brand} ${matchedCar.model} (${fmtMoney(matchedCar.price)})`, reason, 'car', 'give');
         saveState(); renderAll(); sfx.upgrade();
-        toast(`✅ Выдана: ${sel.brand} ${sel.model}`, 'ok');
-        openAdminPanel(mode, sbSession, 'cars');
-      });
-    }
+        toast(`🚗 Выдана: ${matchedCar.brand} ${matchedCar.model} → ${targetPl.name}!`, 'ok');
+        openAdminPanel(mode, sbSession, 'grant');
+        return;
+      }
+      if (!targetPl.isSelf && dir === 'give') sendOnlineGrant(targetPl, 'item_note', qty, { item, qty }, reason);
+      logAdminAction(dir === 'give' ? 'ВЫДАЧА ПРЕДМЕТА' : 'ЗАБРАЛ ПРЕДМЕТ', `${targetPl.name} (${targetPl.id})`, `${item} ×${qty}`, reason, 'item', dir);
+      sfx[dir === 'give' ? 'upgrade' : 'click']();
+      toast(`${dir === 'give' ? '✅ Выдано' : '🗑 Забрано'}: ${item} ×${qty} → ${targetPl.name}`, dir === 'give' ? 'ok' : 'warn');
+      openAdminPanel(mode, sbSession, 'grant');
+    }));
+
+    document.querySelectorAll('[data-adm-quick]').forEach(b => b.addEventListener('click', () => {
+      const pid = document.getElementById('adm-grant-player')?.value || _admSelectedPlayerId;
+      const targetPl = getPlayerById(pid) || myPlayer;
+      const q = b.dataset.admQuick;
+      if (q === 'slots_add') {
+        if (targetPl.isSelf) state.maxSlots += 1;
+        else sendOnlineGrant(targetPl, 'slot_add', 1, {}, 'OWNER');
+        logAdminAction('ВЫДАЧА СЛОТА', targetPl.name, '+1 слот гаража', 'OWNER', 'item', 'give');
+        toast(`+1 слот гаража → ${targetPl.name}`, 'ok');
+      } else if (q === 'slots_sub') {
+        if (targetPl.isSelf) state.maxSlots = Math.max(1, state.maxSlots - 1);
+        else sendOnlineGrant(targetPl, 'slot_sub', 1, {}, 'OWNER');
+        logAdminAction('ИЗЪЯТИЕ СЛОТА', targetPl.name, '−1 слот гаража', 'OWNER', 'item', 'take');
+        toast(`−1 слот гаража → ${targetPl.name}`, 'warn');
+      } else if (q === 'wanted_clear') {
+        if (targetPl.isSelf) state.wanted = 0;
+        else sendOnlineGrant(targetPl, 'wanted_clear', 0, {}, 'OWNER');
+        logAdminAction('СНЯТИЕ РОЗЫСКА', targetPl.name, '0★', 'OWNER', 'mod', 'give');
+        toast(`Розыск снят → ${targetPl.name}`, 'ok');
+      } else if (q === 'wanted_add') {
+        if (targetPl.isSelf) state.wanted = Math.min(5, state.wanted + 1);
+        else sendOnlineGrant(targetPl, 'wanted_add', 1, {}, 'OWNER');
+        logAdminAction('ВЫДАЧА РОЗЫСКА', targetPl.name, '+1★', 'OWNER', 'mod', 'take');
+        toast(`+1★ розыска → ${targetPl.name}`, 'warn');
+      }
+      saveState(); renderAll(); sfx.click();
+      openAdminPanel(mode, sbSession, 'grant');
+    }));
+
+    document.getElementById('btn-adm-give-plate')?.addEventListener('click', () => {
+      const pid = document.getElementById('adm-grant-player')?.value || _admSelectedPlayerId;
+      const targetPl = getPlayerById(pid) || myPlayer;
+      const rawPlate = (document.getElementById('adm-plate-inp')?.value.trim().toUpperCase()) || genPlate();
+      const customVal = Number(document.getElementById('adm-plate-val')?.value) || 0;
+      const pObj = buildGrantedPlate(rawPlate, customVal);
+      if (targetPl.isSelf) {
+        if (!Array.isArray(state.myPlates)) state.myPlates = [];
+        state.myPlates.unshift(pObj);
+      } else {
+        sendOnlineGrant(targetPl, 'plate_add', pObj.value, { code: pObj.text, value: pObj.value }, 'Эксклюзивный номер OWNER');
+      }
+      logAdminAction('ВЫДАЧА НОМЕРА', targetPl.name, `${pObj.text} (${fmtMoney(pObj.value)})`, 'Эксклюзивный номер OWNER', 'item', 'give');
+      saveState(); renderAll(); sfx.upgrade();
+      toast(`✅ Номер ${pObj.text} (${fmtMoney(pObj.value)}) выдан игроку ${targetPl.name}`, 'ok');
+      openAdminPanel(mode, sbSession, 'grant');
+    });
+
+    // Cars: Grant / Take for SELECTED player
+    document.getElementById('adm-car-search')?.addEventListener('input', (e) => {
+      const nq = normalizeCarQuery(e.target.value);
+      const selEl = document.getElementById('adm-car-sel');
+      if (!selEl) return;
+      const filtered = allGrantCars
+        .map((c, idx) => ({ c, idx }))
+        .filter(({ c }) => {
+          if (!nq) return true;
+          const full = (c.brand + ' ' + c.model + ' ' + c.label).toLowerCase();
+          return full.includes(nq) || nq.split(' ').every(tok => full.includes(tok));
+        });
+      selEl.innerHTML = filtered.length
+        ? filtered.map(({ c, idx }) => `<option value="${idx}">${c.label} — ${fmtMoney(c.price)}</option>`).join('')
+        : `<option value="-1">Ничего не найдено по запросу "${e.target.value}"</option>`;
+    });
+
+    document.getElementById('btn-adm-grant-car')?.addEventListener('click', () => {
+      const pid = document.getElementById('adm-car-player')?.value || _admSelectedPlayerId;
+      const targetPl = getPlayerById(pid) || myPlayer;
+      const sel = allGrantCars[Number(document.getElementById('adm-car-sel').value)];
+      if (!sel) return;
+      if (targetPl.isSelf) {
+        grantCarObjToGarage(sel);
+      } else {
+        targetPl.cars = (targetPl.cars || 0) + 1;
+        sendOnlineGrant(targetPl, 'car_add', sel.price, {
+          brand: sel.brand, model: sel.model, body: sel.body, price: sel.price,
+          photo: sel.photo, engineVol: sel.engineVol, color: sel.color, colorName: sel.colorName, tag: sel.tag || null
+        }, 'Выдача авто OWNER').then(ok => {
+          if (ok) toast(`🌐 Авто отправлено онлайн игроку ${targetPl.name}!`, 'ok');
+        });
+      }
+      logAdminAction('ВЫДАЧА АВТО', `${targetPl.name} (${targetPl.id})`, `${sel.brand} ${sel.model} (${fmtMoney(sel.price)})`, 'Выдача авто OWNER', 'car', 'give');
+      saveState(); renderAll(); sfx.upgrade();
+      toast(`✅ Выдана: ${sel.brand} ${sel.model} → ${targetPl.name}`, 'ok');
+      openAdminPanel(mode, sbSession, 'cars');
+    });
+
+    document.getElementById('btn-adm-take-car')?.addEventListener('click', () => {
+      const pid = document.getElementById('adm-car-player')?.value || _admSelectedPlayerId;
+      const targetPl = getPlayerById(pid) || myPlayer;
+      const sel = allGrantCars[Number(document.getElementById('adm-car-sel').value)];
+      if (!sel) return;
+      if (targetPl.isSelf) {
+        const idx = state.garage.findIndex(c => c.brand === sel.brand && c.model === sel.model);
+        if (idx >= 0) state.garage.splice(idx, 1);
+      } else {
+        if (targetPl.cars > 0) targetPl.cars -= 1;
+        sendOnlineGrant(targetPl, 'car_take', 0, { brand: sel.brand, model: sel.model }, 'Изъятие авто OWNER');
+      }
+      logAdminAction('ЗАБРАЛ АВТО', `${targetPl.name} (${targetPl.id})`, `${sel.brand} ${sel.model}`, 'Изъятие авто OWNER', 'car', 'take');
+      saveState(); renderAll(); sfx.click();
+      toast(`🗑 Забрано авто: ${sel.brand} ${sel.model} у ${targetPl.name}`, 'warn');
+      openAdminPanel(mode, sbSession, 'cars');
+    });
 
     document.querySelectorAll('[data-adm-del-car]').forEach(b => b.addEventListener('click', () => {
       const cid = Number(b.dataset.admDelCar);
       const car = state.garage.find(x => x.id === cid);
       state.garage = state.garage.filter(x => x.id !== cid);
-      if (car) logAdminAction('DELETE_CAR', `${car.brand} ${car.model}`, car.basePrice, 'Удаление OWNER');
+      if (car) logAdminAction('ЗАБРАЛ АВТО', `${myPlayer.name} (${myPlayer.id})`, `${car.brand} ${car.model}`, 'Удаление из гаража OWNER', 'car', 'take');
       saveState(); renderAll(); sfx.click();
       openAdminPanel(mode, sbSession, 'cars');
     }));
 
+    // Logs tab: filter, search, copy, export JSON, clear
+    const applyLogFilter = () => {
+      const q = (document.getElementById('adm-log-search')?.value || '').trim().toLowerCase();
+      document.querySelectorAll('.adm-log-row').forEach(row => {
+        const catOk = (_admLogFilter === 'all' || row.dataset.cat === _admLogFilter);
+        const qOk = (!q || row.dataset.q.includes(q));
+        row.classList.toggle('hidden', !(catOk && qOk));
+      });
+    };
+    document.getElementById('adm-log-search')?.addEventListener('input', applyLogFilter);
+    document.querySelectorAll('[data-adm-lf]').forEach(b => b.addEventListener('click', () => {
+      _admLogFilter = b.dataset.admLf;
+      sfx.click();
+      openAdminPanel(mode, sbSession, 'logs');
+    }));
+    applyLogFilter();
+
+    document.getElementById('btn-adm-log-copy')?.addEventListener('click', () => {
+      const txt = state.adminAuditLogs.map(l => `[${l.time}] ${l.action} | ${l.target} | ${l.amount} | ${l.reason}`).join('\n');
+      navigator.clipboard?.writeText(txt).then(() => toast('📋 Логи скопированы в буфер!', 'ok')).catch(() => toast('Не удалось скопировать', 'warn'));
+    });
+    document.getElementById('btn-adm-log-export')?.addEventListener('click', () => {
+      const blob = new Blob([JSON.stringify(state.adminAuditLogs, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `perekup-logs-${new Date().toISOString().slice(0,10)}.json`;
+      a.click();
+      toast('⬇ Файл логов скачан (JSON)', 'ok');
+    });
+    document.getElementById('btn-adm-log-clear')?.addEventListener('click', () => {
+      if (!confirm('Очистить весь журнал логов OWNER?')) return;
+      state.adminAuditLogs = [];
+      saveState(); sfx.click();
+      toast('Журнал очищен', 'info');
+      openAdminPanel(mode, sbSession, 'logs');
+    });
+
+    // Moderation
     document.querySelectorAll('[data-adm-rep]').forEach(b => b.addEventListener('click', () => {
       const rid = b.dataset.admRep;
       state.adminReports = state.adminReports.filter(x => x.id !== rid);
-      logAdminAction('RESOLVE_REPORT', rid, null, 'Жалоба закрыта');
+      logAdminAction('RESOLVE_REPORT', rid, null, 'Жалоба закрыта', 'mod', 'neutral');
       sfx.click();
       openAdminPanel(mode, sbSession, 'mod');
     }));
@@ -9719,7 +10669,7 @@ button[class*="bg-slate-800"]:not(.tab-btn):hover{background:rgba(255,255,255,.1
       const mid = Number(b.dataset.admDelMkt);
       const c = state.market.find(x => x.id === mid);
       state.market = state.market.filter(x => x.id !== mid);
-      if (c) logAdminAction('REMOVE_LISTING', `${c.brand} ${c.model}`, c.askPrice, 'Подозрительное объявление');
+      if (c) logAdminAction('REMOVE_LISTING', `${c.brand} ${c.model}`, c.askPrice, 'Подозрительное объявление', 'mod', 'take');
       saveState(); renderAll(); sfx.click();
       openAdminPanel(mode, sbSession, 'mod');
     }));
@@ -10130,6 +11080,9 @@ button[class*="bg-slate-800"]:not(.tab-btn):hover{background:rgba(255,255,255,.1
           : await sb.auth.signInWithPassword({ email, password });
         if (res.error) throw res.error;
         mpUser = res.data.user;
+        try {
+          logPlayerEvent(isSignup ? 'REGISTER' : 'LOGIN', nick || mpUser?.user_metadata?.nickname || email, mpUser?.id, email, state.money, isSignup ? 'Регистрация аккаунта' : 'Вход в аккаунт');
+        } catch (_) {}
         if (!res.data.session) {
           setStatus('warn', 'Ждём подтверждения email');
           toast('Аккаунт создан! Подтверди email из письма, чтобы войти.', 'ok');
@@ -10377,6 +11330,7 @@ button[class*="bg-slate-800"]:not(.tab-btn):hover{background:rgba(255,255,255,.1
         ov.classList.add('hidden');
         ov.style.display = 'none';
       }, 340);
+      try { logPlayerEvent('ENTER_GAME', nick, null, null, state.money, 'Вход через главное меню'); setTimeout(checkOnlineGrants, 1000); } catch (_) {}
       sfx.upgrade();
       toast(`👋 Добро пожаловать, ${nick}!`, 'ok');
     });

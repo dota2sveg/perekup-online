@@ -1,4 +1,4 @@
-const CACHE = "perekup-online-v4";
+const CACHE = "perekup-online-v9";
 const CORE = [
   "./",
   "./index.html",
