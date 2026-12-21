@@ -9569,15 +9569,27 @@ create policy "gr_update" on public.player_grants for update using (true);`;
     const sbUrl = (localStorage.getItem('perekup_sb_url') || '').trim().replace(/\/$/, '');
     const sbAnon = (localStorage.getItem('perekup_sb_anon') || '').trim();
     if (!sbUrl || !sbAnon) return;
-    const myNick = ((state.profile && state.profile.name) || localStorage.getItem('perekup_sb_nick') || '').trim();
-    if (!myNick || myNick === 'Перекуп') return;
+    const nickSet = new Set();
+    const n1 = ((state.profile && state.profile.name) || '').trim();
+    const n2 = (localStorage.getItem('perekup_sb_nick') || '').trim();
+    if (n1 && n1 !== 'Перекуп') nickSet.add(n1);
+    if (n2 && n2 !== 'Перекуп') nickSet.add(n2);
+    const myNicks = Array.from(nickSet);
+    if (!myNicks.length) return;
     _checkingGrants = true;
     try {
       const headers = { 'apikey': sbAnon, 'Authorization': 'Bearer ' + sbAnon };
-      const q = `${sbUrl}/rest/v1/player_grants?claimed=eq.false&target_nick=ilike.${encodeURIComponent(myNick)}&order=id.asc&limit=20`;
-      const res = await fetch(q, { headers });
-      if (!res.ok) return;
-      const rows = await res.json();
+      const allRows = [];
+      for (const nk of myNicks) {
+        const q = `${sbUrl}/rest/v1/player_grants?claimed=eq.false&target_nick=ilike.${encodeURIComponent(nk)}&order=id.asc&limit=20`;
+        const r = await fetch(q, { headers });
+        if (r.ok) {
+          const part = await r.json();
+          if (Array.isArray(part)) allRows.push(...part);
+        }
+      }
+      const seenG = new Set();
+      const rows = allRows.filter(g => { if (seenG.has(g.id)) return false; seenG.add(g.id); return true; });
       if (!Array.isArray(rows) || !rows.length) return;
       let changed = false;
       for (const g of rows) {
@@ -10231,6 +10243,20 @@ create policy "gr_update" on public.player_grants for update using (true);`;
       </div>
     `);
 
+    if ((activeAdmTab === 'players' || activeAdmTab === 'logs') && !window._admAutoSyncBusy) {
+      const hasSb = !!(localStorage.getItem('perekup_sb_url') && localStorage.getItem('perekup_sb_anon'));
+      const lastTs = window._admLastSyncTs || 0;
+      if (hasSb && Date.now() - lastTs > 6000) {
+        window._admAutoSyncBusy = true;
+        window._admLastSyncTs = Date.now();
+        syncPlayersFromSupabase().then((ok) => {
+          window._admAutoSyncBusy = false;
+          if (ok && !document.getElementById('modal-root')?.classList.contains('hidden')) {
+            openAdminPanel(mode, sbSession, activeAdmTab);
+          }
+        }).catch(() => { window._admAutoSyncBusy = false; });
+      }
+    }
     document.getElementById('btn-adm-close').addEventListener('click', closeModal);
     document.getElementById('btn-adm-sb')?.addEventListener('click', openOwnerGate);
     document.querySelectorAll('[data-adm-tab]').forEach(b => b.addEventListener('click', () => {
@@ -11001,9 +11027,16 @@ create policy "gr_update" on public.player_grants for update using (true);`;
           if (status === 'SUBSCRIBED') {
             setStatus('ok', 'В сети (Realtime)');
             const myCar = getMyCarInfo();
+            const liveNick = (mpProfile && mpProfile.nickname) || nickInp.value.trim() || localStorage.getItem('perekup_sb_nick') || 'Перекуп';
+            try { localStorage.setItem('perekup_sb_nick', liveNick); } catch (_) {}
+            try {
+              const liveBal = (mpProfile && typeof mpProfile.balance === 'number') ? mpProfile.balance : state.money;
+              logPlayerEvent('LOGIN', liveNick, mpUser.id, mpUser.email || '', liveBal, 'Вход в онлайн-город 2D');
+              setTimeout(checkOnlineGrants, 1200);
+            } catch (_) {}
             await mpChannel.track({
               id: mpUser.id,
-              nickname: (mpProfile && mpProfile.nickname) || nickInp.value.trim() || 'Перекуп',
+              nickname: liveNick,
               carModel: myCar.model
             });
             authBox.classList.add('hidden');
