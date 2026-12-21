@@ -9348,33 +9348,135 @@ button[class*="bg-slate-800"]:not(.tab-btn):hover{background:rgba(255,255,255,.1
     saveState();
   }
 
-  const REGISTRY_SQL_SNIPPET = `-- Вставь это один раз в Supabase -> SQL Editor -> Run
+  const REGISTRY_SQL_SNIPPET = `-- PEREKUP ONLINE: server-side player registry + device login audit
+-- Run once in Supabase Dashboard -> SQL Editor -> New query -> Run.
+
 create table if not exists public.player_registry (
   id text primary key,
   nickname text not null,
   email text,
-  balance bigint default 10000,
-  cars_count int default 0,
-  source text default 'web',
-  registered_at timestamptz default now(),
-  last_seen timestamptz default now()
+  balance bigint not null default 10000,
+  cars_count integer not null default 0,
+  source text not null default 'supabase_auth',
+  device text,
+  registered_at timestamptz not null default now(),
+  last_seen timestamptz not null default now()
 );
+
 create table if not exists public.player_events (
   id bigserial primary key,
   event_type text not null,
   user_id text,
   nickname text not null,
-  balance bigint default 0,
+  balance bigint not null default 0,
   details text,
-  created_at timestamptz default now()
+  device text,
+  created_at timestamptz not null default now()
 );
+
+alter table public.player_registry add column if not exists device text;
+alter table public.player_events add column if not exists device text;
 alter table public.player_registry enable row level security;
 alter table public.player_events enable row level security;
-create policy "reg_read" on public.player_registry for select using (true);
-create policy "reg_upsert" on public.player_registry for insert with check (true);
-create policy "reg_update" on public.player_registry for update using (true);
-create policy "ev_read" on public.player_events for select using (true);
-create policy "ev_insert" on public.player_events for insert with check (true);
+
+-- Owner check is evaluated on the server, not in browser JavaScript.
+create or replace function public.perekup_is_owner()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1 from public.profiles p
+    where p.id::text = auth.uid()::text and p.role = 'OWNER'
+  );
+$$;
+revoke all on function public.perekup_is_owner() from public;
+grant execute on function public.perekup_is_owner() to authenticated;
+
+-- Remove the old wide-open policies from the previous setup.
+drop policy if exists "reg_read" on public.player_registry;
+drop policy if exists "reg_upsert" on public.player_registry;
+drop policy if exists "reg_update" on public.player_registry;
+drop policy if exists "ev_read" on public.player_events;
+drop policy if exists "ev_insert" on public.player_events;
+drop policy if exists "perekup_registry_owner_read" on public.player_registry;
+drop policy if exists "perekup_registry_self_insert" on public.player_registry;
+drop policy if exists "perekup_registry_self_update" on public.player_registry;
+drop policy if exists "perekup_events_owner_read" on public.player_events;
+drop policy if exists "perekup_events_self_insert" on public.player_events;
+
+create policy "perekup_registry_owner_read" on public.player_registry
+for select to authenticated using (public.perekup_is_owner());
+create policy "perekup_registry_self_insert" on public.player_registry
+for insert to authenticated with check (id = auth.uid()::text);
+create policy "perekup_registry_self_update" on public.player_registry
+for update to authenticated using (id = auth.uid()::text)
+with check (id = auth.uid()::text);
+create policy "perekup_events_owner_read" on public.player_events
+for select to authenticated using (public.perekup_is_owner());
+create policy "perekup_events_self_insert" on public.player_events
+for insert to authenticated with check (user_id = auth.uid()::text);
+
+create index if not exists player_registry_last_seen_idx on public.player_registry(last_seen desc);
+create index if not exists player_events_created_at_idx on public.player_events(created_at desc);
+
+-- Every new Supabase Auth account is registered even if browser-side JS fails.
+create or replace function public.perekup_handle_new_auth_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, auth
+as $$
+declare
+  v_nickname text;
+begin
+  v_nickname := coalesce(nullif(new.raw_user_meta_data->>'nickname', ''), split_part(coalesce(new.email, 'Игрок'), '@', 1));
+  insert into public.player_registry (id, nickname, email, source, registered_at, last_seen)
+  values (new.id::text, v_nickname, new.email, 'supabase_auth', coalesce(new.created_at, now()), now())
+  on conflict (id) do update set
+    email = excluded.email,
+    nickname = coalesce(nullif(public.player_registry.nickname, ''), excluded.nickname);
+
+  if not exists (
+    select 1 from public.player_events e
+    where e.user_id = new.id::text and e.event_type = 'REGISTER'
+  ) then
+    insert into public.player_events (event_type, user_id, nickname, balance, details, created_at)
+    values ('REGISTER', new.id::text, v_nickname, 10000, 'Регистрация через Supabase Auth', coalesce(new.created_at, now()));
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists perekup_auth_user_created on auth.users;
+create trigger perekup_auth_user_created
+after insert on auth.users
+for each row execute procedure public.perekup_handle_new_auth_user();
+
+-- Backfill accounts that already exist in Supabase Auth (including the phone + PC accounts).
+insert into public.player_registry (id, nickname, email, source, registered_at, last_seen)
+select u.id::text,
+       coalesce(nullif(u.raw_user_meta_data->>'nickname', ''), split_part(coalesce(u.email, 'Игрок'), '@', 1)),
+       u.email, 'supabase_auth', coalesce(u.created_at, now()), coalesce(u.last_sign_in_at, u.created_at, now())
+from auth.users u
+on conflict (id) do update set
+  email = excluded.email,
+  nickname = coalesce(nullif(public.player_registry.nickname, ''), excluded.nickname),
+  last_seen = greatest(public.player_registry.last_seen, excluded.last_seen);
+
+insert into public.player_events (event_type, user_id, nickname, balance, details, created_at)
+select 'REGISTER', u.id::text,
+       coalesce(nullif(u.raw_user_meta_data->>'nickname', ''), split_part(coalesce(u.email, 'Игрок'), '@', 1)),
+       10000, 'Существующий аккаунт: импорт из Supabase Auth', coalesce(u.created_at, now())
+from auth.users u
+where not exists (
+  select 1 from public.player_events e
+  where e.user_id = u.id::text and e.event_type = 'REGISTER'
+);
+
+-- Existing grant system (kept for the current admin panel).
 create table if not exists public.player_grants (
   id bigserial primary key,
   target_id text,
@@ -9388,9 +9490,17 @@ create table if not exists public.player_grants (
   created_at timestamptz default now()
 );
 alter table public.player_grants enable row level security;
-create policy "gr_read" on public.player_grants for select using (true);
-create policy "gr_insert" on public.player_grants for insert with check (true);
-create policy "gr_update" on public.player_grants for update using (true);`;
+drop policy if exists "gr_read" on public.player_grants;
+drop policy if exists "gr_insert" on public.player_grants;
+drop policy if exists "gr_update" on public.player_grants;
+create policy "gr_read" on public.player_grants
+for select to authenticated using (public.perekup_is_owner());
+create policy "gr_insert" on public.player_grants
+for insert to authenticated with check (public.perekup_is_owner());
+create policy "gr_update" on public.player_grants
+for update to authenticated using (public.perekup_is_owner())
+with check (public.perekup_is_owner());
+`;
 
   let _admSbClient = null;
   let _admSbSig = '';
@@ -9410,29 +9520,32 @@ create policy "gr_update" on public.player_grants for update using (true);`;
     }
   }
 
-  async function logPlayerEvent(eventType, nick, userId, email, balance, details) {
+  function getPlayerDeviceLabel() {
+    const ua = navigator.userAgent || '';
+    const platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || 'Устройство';
+    const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Браузер';
+    const os = /Android/i.test(ua) ? 'Android' : /iPhone|iPad|iPod/i.test(ua) ? 'iOS' : /Windows/i.test(ua) ? 'Windows' : /Mac OS/i.test(ua) ? 'macOS' : /Linux/i.test(ua) ? 'Linux' : platform;
+    return `${os} · ${browser}`;
+  }
+
+  async function logPlayerEvent(eventType, nick, userId, email, balance, details, authClient = null) {
     ensureAdminState();
     const safeNick = (nick || 'Перекуп').trim();
     const safeId = userId || ('WEB-' + safeNick.toLowerCase().replace(/[^a-zа-я0-9_]/gi, '').slice(0, 12));
-    const nowStr = new Date().toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+    const now = new Date();
+    const nowStr = now.toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+    const device = getPlayerDeviceLabel();
+    const eventDetails = [details || (email ? `Email: ${email}` : 'Зашёл в игру'), `Устройство: ${device}`].join(' · ');
 
-    // Local log & player registry (never duplicate yourself as a WEB-* row)
     const myOwnNick = ((state.profile && state.profile.name) || '').trim().toLowerCase();
     const isSelfEntry = (safeId === 'USR-0001') || (myOwnNick && safeNick.toLowerCase() === myOwnNick && String(safeId).startsWith('WEB-'));
-    let existing = state.adminPlayers.find(p => p.id === safeId || p.name.toLowerCase() === safeNick.toLowerCase());
+    let existing = state.adminPlayers.find(p => p.id === safeId || String(p.name || '').toLowerCase() === safeNick.toLowerCase());
     if (!isSelfEntry) {
       if (!existing) {
         state.adminPlayers.unshift({
-          id: safeId,
-          name: safeNick,
-          email: email || '',
-          balance: Number(balance) || 0,
-          online: true,
-          banned: false,
-          cars: (state.garage || []).length,
-          deals: 0,
-          registeredAt: nowStr,
-          lastSeen: nowStr
+          id: safeId, name: safeNick, email: email || '', balance: Number(balance) || 0,
+          online: true, banned: false, cars: (state.garage || []).length, deals: 0,
+          registeredAt: eventType === 'REGISTER' ? nowStr : '', lastSeen: nowStr, device
         });
       } else {
         existing.name = safeNick;
@@ -9440,33 +9553,35 @@ create policy "gr_update" on public.player_grants for update using (true);`;
         existing.balance = Number(balance) || existing.balance;
         existing.online = true;
         existing.lastSeen = nowStr;
+        existing.device = device;
       }
     }
 
     const label = eventType === 'REGISTER' ? 'РЕГИСТРАЦИЯ' : eventType === 'LOGIN' ? 'ВХОД (АККАУНТ)' : 'ВХОД В ИГРУ';
-    logAdminAction(label, `${safeNick} (${safeId.slice(0, 12)})`, balance != null ? balance : state.money, details || (email ? `Email: ${email}` : 'Зашёл в игру'), 'auth', eventType === 'REGISTER' ? 'give' : 'neutral');
+    logAdminAction(label, `${safeNick} (${String(safeId).slice(0, 12)})`, balance != null ? balance : state.money, eventDetails, 'auth', eventType === 'REGISTER' ? 'give' : 'neutral');
 
-    // Real Supabase sync via official SDK (works with both anon eyJ... and sb_publishable_... keys!)
+    // Registration is written by a database trigger on auth.users. This client writes only authenticated logins.
+    if (eventType === 'REGISTER') return true;
     try {
-      const client = _getSbClient();
-      if (!client) return;
-      client.from('player_registry').upsert({
-        id: safeId,
-        nickname: safeNick,
-        email: email || null,
-        balance: Math.round(Number(balance) || 0),
-        cars_count: (state.garage || []).length,
-        source: eventType === 'REGISTER' ? 'signup' : eventType === 'LOGIN' ? 'login' : 'welcome',
-        last_seen: new Date().toISOString()
-      }, { onConflict: 'id' }).then(() => {}).catch(() => {});
-      client.from('player_events').insert({
-        event_type: eventType,
-        user_id: safeId,
-        nickname: safeNick,
-        balance: Math.round(Number(balance) || 0),
-        details: details || (email ? `Email: ${email}` : 'Вход в игру')
-      }).then(() => {}).catch(() => {});
-    } catch (_) {}
+      const client = authClient || _getSbClient();
+      if (!client) throw new Error('Supabase client не настроен');
+      const { error: regError } = await client.from('player_registry').upsert({
+        id: safeId, nickname: safeNick, email: email || null,
+        balance: Math.round(Number(balance) || 0), cars_count: (state.garage || []).length,
+        source: 'login', device, last_seen: now.toISOString()
+      }, { onConflict: 'id' });
+      if (regError) throw regError;
+      const { error: eventError } = await client.from('player_events').insert({
+        event_type: eventType, user_id: safeId, nickname: safeNick,
+        balance: Math.round(Number(balance) || 0), details: eventDetails, device
+      });
+      if (eventError) throw eventError;
+      return true;
+    } catch (e) {
+      console.error('[Perekup player log]', e);
+      toast('Не удалось записать вход в Supabase: ' + (e.message || e), 'warn');
+      return false;
+    }
   }
 
   async function syncPlayersFromSupabase(silent = false) {
@@ -9500,12 +9615,13 @@ create policy "gr_update" on public.player_grants for update using (true);`;
           name: r.nickname,
           email: r.email || '',
           balance: Number(r.balance) || 0,
-          online: true,
+          online: !!r.last_seen && (Date.now() - new Date(r.last_seen).getTime() < 120000),
           banned: idx >= 0 ? state.adminPlayers[idx].banned : false,
           cars: Number(r.cars_count) || 0,
           deals: 0,
           registeredAt: regDt,
-          lastSeen: dt
+          lastSeen: dt,
+          device: r.device || ''
         };
         if (idx >= 0) state.adminPlayers[idx] = { ...state.adminPlayers[idx], ...obj };
         else state.adminPlayers.push(obj);
@@ -9812,6 +9928,13 @@ create policy "gr_update" on public.player_grants for update using (true);`;
           toast('⛔ Доступ запрещён: на сервере у аккаунта нет роли OWNER!', 'err');
           return;
         }
+        const adminClient = _getSbClient();
+        if (!adminClient) throw new Error('Не удалось создать Supabase-клиент админки');
+        const { error: sessionError } = await adminClient.auth.setSession({
+          access_token: auth.access_token,
+          refresh_token: auth.refresh_token
+        });
+        if (sessionError) throw sessionError;
         sfx.upgrade();
         toast(`✅ Сервер подтвердил OWNER: ${rows[0].nickname || email}`, 'ok');
         openAdminPanel('SUPABASE', { url, anon, token: auth.access_token, userId: auth.user.id });
@@ -10006,7 +10129,7 @@ create policy "gr_update" on public.player_grants for update using (true);`;
                   <span class="text-[10px] font-mono text-zinc-500">${p.id}</span>
                   ${p.banned ? '<span class="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[9px]">BAN</span>' : ''}
                 </div>
-                <div class="text-[11px] text-zinc-400 mt-0.5">Баланс: <b class="text-emerald-400">${fmtMoney(p.balance)}</b> · Авто: ${p.cars} · Сделок: ${p.deals}${p.registeredAt ? ` · <span class="text-sky-300">Рег: ${p.registeredAt}</span>` : ''}</div>
+                <div class="text-[11px] text-zinc-400 mt-0.5">Баланс: <b class="text-emerald-400">${fmtMoney(p.balance)}</b> · Авто: ${p.cars} · Сделок: ${p.deals}${p.email ? ` · <span class="text-zinc-300">${p.email}</span>` : ''}${p.registeredAt ? ` · <span class="text-sky-300">Рег: ${p.registeredAt}</span>` : ''}${p.lastSeen ? ` · <span class="text-zinc-300">Был: ${p.lastSeen}</span>` : ''}${p.device ? ` · <span class="text-fuchsia-300">${p.device}</span>` : ''}</div>
               </div>
               <div class="flex items-center gap-1 shrink-0">
                 <button data-adm-manage="${p.id}" class="px-2 py-1.5 rounded-lg bg-amber-500/20 border border-amber-400/40 text-amber-300 text-[10px] font-bold">Выдать</button>
@@ -10718,6 +10841,8 @@ create policy "gr_update" on public.player_grants for update using (true);`;
     const keysHeld = new Set();
     let lastBroadcast = 0;
     let rafId = null;
+    let registryHeartbeat = null;
+    let lastLoginLogAt = 0;
 
     const urlInp = document.getElementById('mp-sb-url');
     const anonInp = document.getElementById('mp-sb-anon');
@@ -10983,6 +11108,21 @@ create policy "gr_update" on public.player_grants for update using (true);`;
       rafId = requestAnimationFrame(drawMapFrame);
     };
 
+    const stopRegistryHeartbeat = () => {
+      if (registryHeartbeat) clearInterval(registryHeartbeat);
+      registryHeartbeat = null;
+    };
+    const startRegistryHeartbeat = () => {
+      stopRegistryHeartbeat();
+      if (!sb || !mpUser) return;
+      const touch = async () => {
+        const { error } = await sb.from('player_registry').update({ last_seen: new Date().toISOString() }).eq('id', mpUser.id);
+        if (error) console.warn('[Perekup heartbeat]', error.message);
+      };
+      touch();
+      registryHeartbeat = setInterval(touch, 45000);
+    };
+
     const connectRealtime = async () => {
       if (!sb || !mpUser) return;
       await refreshMpProfile();
@@ -11024,11 +11164,15 @@ create policy "gr_update" on public.player_grants for update using (true);`;
             const myCar = getMyCarInfo();
             const liveNick = (mpProfile && mpProfile.nickname) || nickInp.value.trim() || localStorage.getItem('perekup_sb_nick') || 'Перекуп';
             try { localStorage.setItem('perekup_sb_nick', liveNick); } catch (_) {}
+            startRegistryHeartbeat();
             try {
               const liveBal = (mpProfile && typeof mpProfile.balance === 'number') ? mpProfile.balance : state.money;
-              logPlayerEvent('LOGIN', liveNick, mpUser.id, mpUser.email || '', liveBal, 'Вход в онлайн-город 2D');
+              if (Date.now() - lastLoginLogAt > 90000) {
+                lastLoginLogAt = Date.now();
+                await logPlayerEvent('LOGIN', liveNick, mpUser.id, mpUser.email || '', liveBal, 'Вход в онлайн-город 2D', sb);
+              }
               setTimeout(checkOnlineGrants, 1200);
-            } catch (_) {}
+            } catch (logErr) { console.warn('[Perekup login event]', logErr); }
             await mpChannel.track({
               id: mpUser.id,
               nickname: liveNick,
@@ -11108,9 +11252,9 @@ create policy "gr_update" on public.player_grants for update using (true);`;
           : await sb.auth.signInWithPassword({ email, password });
         if (res.error) throw res.error;
         mpUser = res.data.user;
-        try {
-          logPlayerEvent(isSignup ? 'REGISTER' : 'LOGIN', nick || mpUser?.user_metadata?.nickname || email, mpUser?.id, email, state.money, isSignup ? 'Регистрация аккаунта' : 'Вход в аккаунт');
-        } catch (_) {}
+        if (isSignup) {
+          await logPlayerEvent('REGISTER', nick || mpUser?.user_metadata?.nickname || email, mpUser?.id, email, state.money, 'Регистрация аккаунта', sb);
+        }
         if (!res.data.session) {
           setStatus('warn', 'Ждём подтверждения email');
           toast('Аккаунт создан! Подтверди email из письма, чтобы войти.', 'ok');
@@ -11162,6 +11306,7 @@ create policy "gr_update" on public.player_grants for update using (true);`;
     document.getElementById('btn-mp-signup')?.addEventListener('click', () => doAuth(true));
 
     document.getElementById('btn-mp-logout')?.addEventListener('click', async () => {
+      stopRegistryHeartbeat();
       if (mpChannel && sb) await sb.removeChannel(mpChannel);
       if (sb) await sb.auth.signOut();
       if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
