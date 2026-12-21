@@ -9392,6 +9392,24 @@ create policy "gr_read" on public.player_grants for select using (true);
 create policy "gr_insert" on public.player_grants for insert with check (true);
 create policy "gr_update" on public.player_grants for update using (true);`;
 
+  let _admSbClient = null;
+  let _admSbSig = '';
+  function _getSbClient() {
+    try {
+      const sbUrl = (localStorage.getItem('perekup_sb_url') || '').trim().replace(/\/$/, '');
+      const sbAnon = (localStorage.getItem('perekup_sb_anon') || '').trim();
+      if (!sbUrl || !sbAnon || !window.supabase || typeof window.supabase.createClient !== 'function') return null;
+      const sig = sbUrl + '|' + sbAnon;
+      if (!_admSbClient || _admSbSig !== sig) {
+        _admSbClient = window.supabase.createClient(sbUrl, sbAnon, { auth: { persistSession: false, autoRefreshToken: false } });
+        _admSbSig = sig;
+      }
+      return _admSbClient;
+    } catch (_) {
+      return null;
+    }
+  }
+
   async function logPlayerEvent(eventType, nick, userId, email, balance, details) {
     ensureAdminState();
     const safeNick = (nick || 'Перекуп').trim();
@@ -9428,62 +9446,48 @@ create policy "gr_update" on public.player_grants for update using (true);`;
     const label = eventType === 'REGISTER' ? 'РЕГИСТРАЦИЯ' : eventType === 'LOGIN' ? 'ВХОД (АККАУНТ)' : 'ВХОД В ИГРУ';
     logAdminAction(label, `${safeNick} (${safeId.slice(0, 12)})`, balance != null ? balance : state.money, details || (email ? `Email: ${email}` : 'Зашёл в игру'), 'auth', eventType === 'REGISTER' ? 'give' : 'neutral');
 
-    // Real Supabase sync if URL + ANON key are set
+    // Real Supabase sync via official SDK (works with both anon eyJ... and sb_publishable_... keys!)
     try {
-      const sbUrl = (localStorage.getItem('perekup_sb_url') || '').trim().replace(/\/$/, '');
-      const sbAnon = (localStorage.getItem('perekup_sb_anon') || '').trim();
-      if (!sbUrl || !sbAnon) return;
-      const headers = {
-        'Content-Type': 'application/json',
-        'apikey': sbAnon,
-        'Authorization': 'Bearer ' + sbAnon
-      };
-      fetch(`${sbUrl}/rest/v1/player_registry?on_conflict=id`, {
-        method: 'POST',
-        headers: { ...headers, 'Prefer': 'resolution=merge-duplicates,return=minimal' },
-        body: JSON.stringify({
-          id: safeId,
-          nickname: safeNick,
-          email: email || null,
-          balance: Math.round(Number(balance) || 0),
-          cars_count: (state.garage || []).length,
-          source: eventType === 'REGISTER' ? 'signup' : eventType === 'LOGIN' ? 'login' : 'welcome',
-          last_seen: new Date().toISOString()
-        })
-      }).catch(() => {});
-      fetch(`${sbUrl}/rest/v1/player_events`, {
-        method: 'POST',
-        headers: { ...headers, 'Prefer': 'return=minimal' },
-        body: JSON.stringify({
-          event_type: eventType,
-          user_id: safeId,
-          nickname: safeNick,
-          balance: Math.round(Number(balance) || 0),
-          details: details || (email ? `Email: ${email}` : 'Вход в игру')
-        })
-      }).catch(() => {});
+      const client = _getSbClient();
+      if (!client) return;
+      client.from('player_registry').upsert({
+        id: safeId,
+        nickname: safeNick,
+        email: email || null,
+        balance: Math.round(Number(balance) || 0),
+        cars_count: (state.garage || []).length,
+        source: eventType === 'REGISTER' ? 'signup' : eventType === 'LOGIN' ? 'login' : 'welcome',
+        last_seen: new Date().toISOString()
+      }, { onConflict: 'id' }).then(() => {}).catch(() => {});
+      client.from('player_events').insert({
+        event_type: eventType,
+        user_id: safeId,
+        nickname: safeNick,
+        balance: Math.round(Number(balance) || 0),
+        details: details || (email ? `Email: ${email}` : 'Вход в игру')
+      }).then(() => {}).catch(() => {});
     } catch (_) {}
   }
 
-  async function syncPlayersFromSupabase() {
-    const sbUrl = (localStorage.getItem('perekup_sb_url') || '').trim().replace(/\/$/, '');
-    const sbAnon = (localStorage.getItem('perekup_sb_anon') || '').trim();
-    if (!sbUrl || !sbAnon) {
-      toast('Сначала укажи Supabase URL и ANON KEY (вкладка «Онлайн» или кнопка «🌐 Supabase»)', 'warn');
+  async function syncPlayersFromSupabase(silent = false) {
+    const client = _getSbClient();
+    if (!client) {
+      if (!silent) toast('Сначала укажи Supabase URL и ключ (вкладка «Онлайн» или «🌐 Supabase»)', 'warn');
       return false;
     }
-    const headers = { 'apikey': sbAnon, 'Authorization': 'Bearer ' + sbAnon };
     try {
-      const [regRes, evRes] = await Promise.all([
-        fetch(`${sbUrl}/rest/v1/player_registry?select=*&order=last_seen.desc&limit=100`, { headers }),
-        fetch(`${sbUrl}/rest/v1/player_events?select=*&order=created_at.desc&limit=100`, { headers })
+      const [regQ, evQ] = await Promise.all([
+        client.from('player_registry').select('*').order('last_seen', { ascending: false }).limit(100),
+        client.from('player_events').select('*').order('created_at', { ascending: false }).limit(100)
       ]);
-      if (!regRes.ok || !evRes.ok) {
-        toast('Таблицы player_registry / player_events ещё не созданы. Нажми «⚙️ SQL» и вставь код в Supabase!', 'warn');
+      if (regQ.error || evQ.error) {
+        const err = regQ.error || evQ.error;
+        console.warn('[Supabase Sync]', err);
+        if (!silent) toast(`Supabase ошибка: ${err.message || err.code || 'проверь таблицы'}`, 'warn');
         return false;
       }
-      const regs = await regRes.json();
-      const evs = await evRes.json();
+      const regs = regQ.data || [];
+      const evs = evQ.data || [];
       ensureAdminState();
       const myNickSync = ((state.profile && state.profile.name) || '').trim().toLowerCase();
       regs.forEach(r => {
@@ -9525,39 +9529,29 @@ create policy "gr_update" on public.player_grants for update using (true);`;
       });
       if (state.adminAuditLogs.length > 250) state.adminAuditLogs.length = 250;
       saveState();
-      toast(`✅ Загружено игроков: ${regs.length}, событий: ${evs.length}`, 'ok');
+      if (!silent) toast(`✅ Загружено игроков: ${regs.length}, событий: ${evs.length}`, 'ok');
       return true;
     } catch (e) {
-      toast('Ошибка загрузки из Supabase: ' + (e.message || e), 'err');
+      if (!silent) toast('Ошибка загрузки из Supabase: ' + (e.message || e), 'err');
       return false;
     }
   }
 
   async function sendOnlineGrant(targetPl, grantType, amount = 0, payload = {}, reason = 'OWNER') {
     try {
-      const sbUrl = (localStorage.getItem('perekup_sb_url') || '').trim().replace(/\/$/, '');
-      const sbAnon = (localStorage.getItem('perekup_sb_anon') || '').trim();
-      if (!sbUrl || !sbAnon || !targetPl) return false;
-      const res = await fetch(`${sbUrl}/rest/v1/player_grants`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'apikey': sbAnon,
-          'Authorization': 'Bearer ' + sbAnon,
-          'Prefer': 'return=minimal'
-        },
-        body: JSON.stringify({
-          target_id: targetPl.id || null,
-          target_nick: targetPl.name || '',
-          grant_type: grantType,
-          amount: Math.round(Number(amount) || 0),
-          payload: payload || {},
-          reason: reason || 'OWNER',
-          actor: (state.profile && state.profile.name) || 'OWNER',
-          claimed: false
-        })
+      const client = _getSbClient();
+      if (!client || !targetPl) return false;
+      const { error } = await client.from('player_grants').insert({
+        target_id: targetPl.id || null,
+        target_nick: targetPl.name || '',
+        grant_type: grantType,
+        amount: Math.round(Number(amount) || 0),
+        payload: payload || {},
+        reason: reason || 'OWNER',
+        actor: (state.profile && state.profile.name) || 'OWNER',
+        claimed: false
       });
-      return res.ok;
+      return !error;
     } catch (_) {
       return false;
     }
@@ -9578,30 +9572,31 @@ create policy "gr_update" on public.player_grants for update using (true);`;
     if (!myNicks.length) return;
     _checkingGrants = true;
     try {
-      const headers = { 'apikey': sbAnon, 'Authorization': 'Bearer ' + sbAnon };
+      const client = _getSbClient();
+      if (!client) return;
       const allRows = [];
       for (const nk of myNicks) {
-        const q = `${sbUrl}/rest/v1/player_grants?claimed=eq.false&target_nick=ilike.${encodeURIComponent(nk)}&order=id.asc&limit=20`;
-        const r = await fetch(q, { headers });
-        if (r.ok) {
-          const part = await r.json();
-          if (Array.isArray(part)) allRows.push(...part);
-        }
+        const { data: part, error: qErr } = await client
+          .from('player_grants')
+          .select('*')
+          .eq('claimed', false)
+          .ilike('target_nick', nk)
+          .order('id', { ascending: true })
+          .limit(20);
+        if (!qErr && Array.isArray(part)) allRows.push(...part);
       }
       const seenG = new Set();
       const rows = allRows.filter(g => { if (seenG.has(g.id)) return false; seenG.add(g.id); return true; });
-      if (!Array.isArray(rows) || !rows.length) return;
+      if (!rows.length) return;
       let changed = false;
       for (const g of rows) {
-        // Mark claimed first so it won't double-apply on parallel tabs
-        const patchRes = await fetch(`${sbUrl}/rest/v1/player_grants?id=eq.${g.id}&claimed=eq.false`, {
-          method: 'PATCH',
-          headers: { ...headers, 'Content-Type': 'application/json', 'Prefer': 'return=representation' },
-          body: JSON.stringify({ claimed: true })
-        });
-        if (!patchRes.ok) continue;
-        const patched = await patchRes.json();
-        if (!Array.isArray(patched) || !patched.length) continue;
+        const { data: patched, error: pErr } = await client
+          .from('player_grants')
+          .update({ claimed: true })
+          .eq('id', g.id)
+          .eq('claimed', false)
+          .select();
+        if (pErr || !Array.isArray(patched) || !patched.length) continue;
 
         const amt = Number(g.amount) || 0;
         const pl = g.payload || {};
@@ -10246,10 +10241,10 @@ create policy "gr_update" on public.player_grants for update using (true);`;
     if ((activeAdmTab === 'players' || activeAdmTab === 'logs') && !window._admAutoSyncBusy) {
       const hasSb = !!(localStorage.getItem('perekup_sb_url') && localStorage.getItem('perekup_sb_anon'));
       const lastTs = window._admLastSyncTs || 0;
-      if (hasSb && Date.now() - lastTs > 6000) {
+      if (hasSb && Date.now() - lastTs > 15000) {
         window._admAutoSyncBusy = true;
         window._admLastSyncTs = Date.now();
-        syncPlayersFromSupabase().then((ok) => {
+        syncPlayersFromSupabase(true).then((ok) => {
           window._admAutoSyncBusy = false;
           if (ok && !document.getElementById('modal-root')?.classList.contains('hidden')) {
             openAdminPanel(mode, sbSession, activeAdmTab);
@@ -10307,7 +10302,7 @@ create policy "gr_update" on public.player_grants for update using (true);`;
     document.getElementById('btn-adm-sql-log')?.addEventListener('click', openSqlModal);
     const doSyncSb = async () => {
       sfx.click();
-      const ok = await syncPlayersFromSupabase();
+      const ok = await syncPlayersFromSupabase(false);
       if (ok) openAdminPanel(mode, sbSession, activeAdmTab);
     };
     document.getElementById('btn-adm-sync-sb')?.addEventListener('click', doSyncSb);
